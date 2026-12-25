@@ -5,6 +5,12 @@ This project adheres to [Semantic Versioning](https://semver.org/) under the AIO
 
 ## [Unreleased]
 
+### Wave 10 — `void*` C Import, Copy-and-Patch RW→RX Baker & `AoSoA8↔16` Hot-Swap (`885a6c1`..`cfb1d37`)
+- **`header_import.rs` `void*`/`const void*` (`885a6c1`, `#81`):** Mapped `void*`/`const void*` parameters in `header_import.rs`, expanding `libzstd 1.5.5` import to **19/66** symbols including `ZSTD_compress` and `ZSTD_decompress`.
+- **Copy-and-Patch RW→RX Stencil Baker (`dbe659f`, `#82`):** Added C17 `aion_stencil_baker.h`/`.c` baking `x >= threshold` via RW→RX `mmap`/`mprotect` (zero RWX), verified on **6/6** thresholds on x86-64.
+- **`AoSoA8↔AoSoA16` Live Hot-Swap (`dbe659f`, `#83`):** Added zero-`unsafe` Rust `AoSoAState` migration (`hotswap.rs`) and epoch-drained `EpochSwapController`.
+- **Docs, Idioms & Verification (`d8993c5`, `cfb1d37`, `#84`):** Synced roadmap/idioms through Wave 9 and committed Wave 10 workflow script; **`83/83` tests PASS**, zero warnings.
+
 ### Wave 9 — `memcpy` SIMD, LZ4 v2 Fast Path, `0-ULP` ARM64, `llvm-mca`, `libzstd` & IREE (`7df086d`..`9d8f5e7`)
 - **`memcpy` `vload`/`vstore` & LZ4 v2 Fast Path (`7df086d`, `ab0722a`, `#76`):** Switched `vload`/`vstore` to `std::memcpy`, added `src_len==0` (`-1`) guard and 8B/4B LZ4 fast paths: `repetitive_log` `4,005.5 MB/s`, `json_text` `2,480.5 MB/s`, `mixed_telemetry` `2,511.1 MB/s`, `incompressible` `18,193.2 MB/s`, ASan/UBSan `7,808.8 MB/s` (`10.1×` speedup), `big_clen=338` `12,622.7 MB/s` (`93.1%` of `liblz4`).
 - **Cross-ISA Parity & `llvm-mca` (`016fffa`, `0f17a20`, `#77`):** Enforced `-ffp-contract=off` for ARM64 QEMU `0-ULP` bit-exact parity; ran `llvm-mca` on the real 614-line LZ4 body (`IPC 2.18`).
