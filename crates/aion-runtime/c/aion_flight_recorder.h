@@ -42,6 +42,7 @@ typedef struct AionFlightRing {
     AionFlightAtomicU64* buf;
     size_t capacity;
     size_t mask;
+    AionFlightAtomicU64 begin_idx;
     AionFlightAtomicU64 write_idx;
 } AionFlightRing;
 
