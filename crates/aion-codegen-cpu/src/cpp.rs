@@ -1,0 +1,2493 @@
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//! Deterministic C++23 `#line`-annotated backend and `clang++` + `mold` driver.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use aion_ir::{
+    AionDiagnostic, EnumDecl, Expr, ExternCppNode, FnNode, Pattern, ScalarLit, StructDecl,
+    TopNode, Type, WHILE_FUEL_CAP,
+};
+
+use crate::{
+    CodegenOptions, CodegenTier, codegen_diag, contains_loop, int_bit_width, is_float_type,
+    is_int_type, is_signed_int_type, is_unsigned_int_type, mangle_fn_id, mangle_type_name,
+    topo_sort_type_nodes,
+};
+
+const RUNTIME_H_SOURCE: &str = include_str!("../../aion-runtime/c/aion_std_io.h");
+const RUNTIME_C_SOURCE: &str = include_str!("../../aion-runtime/c/aion_std_io.c");
+const RUNTIME_HELPERS_HPP_SOURCE: &str =
+    include_str!("../../aion-runtime/c/aion_rt_helpers.hpp");
+
+struct CppCtx<'a> {
+    structs: BTreeMap<&'a str, &'a StructDecl>,
+    enums: BTreeMap<&'a str, &'a EnumDecl>,
+    fns: BTreeMap<&'a str, &'a FnNode>,
+    externs: BTreeMap<&'a str, &'a ExternCppNode>,
+    opts: &'a CodegenOptions,
+    needs_helpers: bool,
+    needs_std_io: bool,
+    tmp_counter: usize,
+}
+
+impl<'a> CppCtx<'a> {
+    fn new(nodes: &'a [TopNode], opts: &'a CodegenOptions) -> Self {
+        let mut structs = BTreeMap::new();
+        let mut enums = BTreeMap::new();
+        let mut fns = BTreeMap::new();
+        let mut externs = BTreeMap::new();
+        let mut needs_helpers = false;
+        let mut needs_std_io = false;
+
+        for node in nodes {
+            match node {
+                TopNode::Struct(s) => {
+                    structs.insert(s.id.as_str(), s);
+                    for f in &s.fields {
+                        scan_type(&f.ty, &mut needs_helpers, &mut needs_std_io);
+                    }
+                }
+                TopNode::Enum(e) => {
+                    enums.insert(e.id.as_str(), e);
+                    for v in &e.variants {
+                        if let Some(p) = &v.payload {
+                            scan_type(p, &mut needs_helpers, &mut needs_std_io);
+                        }
+                    }
+                }
+                TopNode::ExternCpp(ext) => {
+                    externs.insert(ext.id.as_str(), ext);
+                    needs_std_io = true;
+                    if ext.mxcsr_guard || ext.vzeroupper {
+                        needs_helpers = true;
+                    }
+                    for p in &ext.inputs {
+                        scan_type(&p.ty, &mut needs_helpers, &mut needs_std_io);
+                    }
+                    scan_type(&ext.output.ty, &mut needs_helpers, &mut needs_std_io);
+                }
+                TopNode::Fn(f) => {
+                    fns.insert(f.id.as_str(), f);
+                    for p in &f.inputs {
+                        scan_type(&p.ty, &mut needs_helpers, &mut needs_std_io);
+                    }
+                    scan_type(&f.output.ty, &mut needs_helpers, &mut needs_std_io);
+                    for req in &f.requires {
+                        scan_expr(req, &mut needs_helpers, &mut needs_std_io);
+                    }
+                    for ens in &f.ensures {
+                        scan_expr(ens, &mut needs_helpers, &mut needs_std_io);
+                    }
+                    scan_expr(&f.body, &mut needs_helpers, &mut needs_std_io);
+                }
+            }
+        }
+
+        if needs_helpers {
+            needs_std_io = true;
+        }
+
+        Self {
+            structs,
+            enums,
+            fns,
+            externs,
+            opts,
+            needs_helpers,
+            needs_std_io,
+            tmp_counter: 0,
+        }
+    }
+
+    fn fresh_tmp(&mut self, prefix: &str) -> String {
+        let id = self.tmp_counter;
+        self.tmp_counter += 1;
+        format!("__aion_{prefix}_{id}")
+    }
+
+    fn infer_type(&self, expr: &Expr, env: &[(String, Type)]) -> Option<Type> {
+        match expr {
+            Expr::Unit => Some(Type::Unit),
+            Expr::Ref(name) => env.iter().rev().find(|(n, _)| n == name).map(|(_, t)| t.clone()),
+            Expr::Lit(lit) => Some(scalar_lit_type(lit)),
+            Expr::ByteLit(bytes) => Some(Type::Array {
+                elem: Box::new(Type::U8),
+                len: u32::try_from(bytes.len()).unwrap_or(u32::MAX),
+            }),
+            Expr::ArrayLit { elem, len, .. } => Some(Type::Array {
+                elem: Box::new(elem.clone()),
+                len: *len,
+            }),
+            Expr::Call {
+                callee, ret_type, ..
+            } => {
+                if let Some(rt) = ret_type {
+                    return Some(rt.clone());
+                }
+                if let Some(f) = self.fns.get(callee.as_str()) {
+                    return Some(f.output.ty.clone());
+                }
+                self.externs
+                    .get(callee.as_str())
+                    .map(|e| e.output.ty.clone())
+            }
+            Expr::SliceView {
+                base,
+                is_mut,
+                elem_type,
+                ..
+            } => {
+                let elem = elem_type.clone().or_else(|| match self.infer_type(base, env) {
+                    Some(Type::Array { elem, .. })
+                    | Some(Type::Slice { elem })
+                    | Some(Type::SliceMut { elem }) => Some(*elem),
+                    _ => None,
+                })?;
+                if *is_mut {
+                    Some(Type::SliceMut {
+                        elem: Box::new(elem),
+                    })
+                } else {
+                    Some(Type::Slice {
+                        elem: Box::new(elem),
+                    })
+                }
+            }
+            Expr::ScalarAlu { op, ty, .. } => {
+                if is_cmp_op(op) {
+                    Some(Type::Bool)
+                } else {
+                    Some(ty.clone())
+                }
+            }
+            Expr::If {
+                then_branch,
+                else_branch,
+                ..
+            } => self
+                .infer_type(then_branch, env)
+                .or_else(|| else_branch.as_deref().and_then(|e| self.infer_type(e, env))),
+            Expr::Let {
+                name, ty, body, ..
+            } => {
+                let mut child = env.to_vec();
+                child.push((name.clone(), ty.clone()));
+                self.infer_type(body, &child)
+            }
+            Expr::Seq { tail, .. } => tail.as_deref().and_then(|t| self.infer_type(t, env)),
+            Expr::StructLit { struct_id, .. } => Some(Type::Named(struct_id.clone())),
+            Expr::Field { base, name } => {
+                let base_ty = self.infer_type(base, env)?;
+                if name == "len"
+                    && matches!(
+                        base_ty,
+                        Type::Array { .. } | Type::Slice { .. } | Type::SliceMut { .. }
+                    )
+                {
+                    return Some(Type::U64);
+                }
+                if let Type::Named(sid) = base_ty {
+                    if let Some(s) = self.structs.get(sid.as_str()) {
+                        return s.fields.iter().find(|f| f.name == *name).map(|f| f.ty.clone());
+                    }
+                }
+                None
+            }
+            Expr::EnumLit { enum_id, .. } => Some(Type::Named(enum_id.clone())),
+            Expr::Match { scrutinee, arms } => {
+                let scrut_ty = self.infer_type(scrutinee, env);
+                for arm in arms {
+                    let mut child = env.to_vec();
+                    self.collect_pattern_bindings(&arm.pat, scrut_ty.as_ref(), &mut child);
+                    if let Some(t) = self.infer_type(&arm.body, &child) {
+                        return Some(t);
+                    }
+                }
+                None
+            }
+            Expr::IndexGet { elem_type, .. } => Some(elem_type.clone()),
+            Expr::SetMut { body, .. } => self.infer_type(body, env),
+            Expr::ForRange { .. }
+            | Expr::While { .. }
+            | Expr::Assert(_)
+            | Expr::Break
+            | Expr::Continue
+            | Expr::Return(_)
+            | Expr::Unreachable => Some(Type::Unit),
+        }
+    }
+
+    fn collect_pattern_bindings(
+        &self,
+        pat: &Pattern,
+        scrut_ty: Option<&Type>,
+        env: &mut Vec<(String, Type)>,
+    ) {
+        match pat {
+            Pattern::Wild | Pattern::Lit(_) => {}
+            Pattern::Bind(name) => {
+                if let Some(ty) = scrut_ty {
+                    env.push((name.clone(), ty.clone()));
+                }
+            }
+            Pattern::Enum {
+                enum_id,
+                variant,
+                payload,
+            } => {
+                if let Some(sub) = payload {
+                    let payload_ty = self.enums.get(enum_id.as_str()).and_then(|e| {
+                        e.variants
+                            .iter()
+                            .find(|v| v.name == *variant)
+                            .and_then(|v| v.payload.as_ref())
+                    });
+                    self.collect_pattern_bindings(sub, payload_ty, env);
+                }
+            }
+        }
+    }
+
+    fn natural_align(&self, ty: &Type) -> u32 {
+        match ty {
+            Type::U8 | Type::I8 | Type::Bool => 1,
+            Type::U16 | Type::I16 | Type::F16 | Type::Bf16 => 2,
+            Type::U32 | Type::I32 | Type::F32 => 4,
+            Type::U64 | Type::I64 | Type::F64 | Type::Slice { .. } | Type::SliceMut { .. } => 8,
+            Type::Array { elem, .. } => self.natural_align(elem),
+            Type::Named(id) => {
+                if let Some(s) = self.structs.get(id.as_str()) {
+                    let fields_max = s
+                        .fields
+                        .iter()
+                        .map(|f| self.natural_align(&f.ty))
+                        .max()
+                        .unwrap_or(1);
+                    fields_max.max(s.align)
+                } else if let Some(e) = self.enums.get(id.as_str()) {
+                    let tag_a = self.natural_align(&e.tag_type);
+                    let p_a = e
+                        .variants
+                        .iter()
+                        .filter_map(|v| v.payload.as_ref().map(|t| self.natural_align(t)))
+                        .max()
+                        .unwrap_or(1);
+                    tag_a.max(p_a)
+                } else {
+                    1
+                }
+            }
+            Type::Unit => 1,
+        }
+    }
+
+    fn enum_has_payload(&self, enum_id: &str) -> bool {
+        self.enums
+            .get(enum_id)
+            .is_some_and(|e| e.variants.iter().any(|v| v.payload.is_some()))
+    }
+}
+
+/// Emit deterministic, `#line`-annotated C++23 with explicit [`CodegenOptions`].
+pub fn emit_cpp23_with_options(
+    nodes: &[TopNode],
+    source_name: &str,
+    opts: &CodegenOptions,
+) -> Result<String, AionDiagnostic> {
+    let mut ctx = CppCtx::new(nodes, opts);
+    let mut out = String::with_capacity(2048);
+    let escaped_src = escape_line_directive_path(source_name);
+
+    out.push_str("// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n");
+    out.push_str("// Generated by aion-codegen-cpu (deterministic C++23 backend).\n");
+    out.push_str("#include <algorithm>\n");
+    out.push_str("#include <array>\n");
+    out.push_str("#include <bit>\n");
+    out.push_str("#include <cmath>\n");
+    out.push_str("#include <cstddef>\n");
+    out.push_str("#include <cstdint>\n");
+    out.push_str("#include <limits>\n");
+    out.push_str("#include <type_traits>\n");
+    if ctx.needs_helpers {
+        out.push_str("\n#include \"aion_rt_helpers.hpp\"\n");
+    } else if ctx.needs_std_io {
+        out.push_str("\n#include \"aion_std_io.h\"\n");
+    }
+    out.push('\n');
+
+    // Emit topologically ordered Struct and Enum declarations.
+    let type_nodes = topo_sort_type_nodes(nodes);
+    for tnode in type_nodes {
+        match tnode {
+            TopNode::Struct(s) => emit_struct_decl(&mut out, &ctx, s),
+            TopNode::Enum(e) => emit_enum_decl(&mut out, e),
+            _ => {}
+        }
+        out.push('\n');
+    }
+
+    // Emit forward declarations for all Fn nodes so emission is order-independent.
+    let mut has_fn_decls = false;
+    for node in nodes {
+        if let TopNode::Fn(f) = node {
+            let sig = format_fn_signature(f);
+            let _ = writeln!(out, "{sig} noexcept;");
+            has_fn_decls = true;
+        }
+    }
+    if has_fn_decls {
+        out.push('\n');
+    }
+
+    // Emit extern "C" declarations and noexcept C++ wrappers for all ExternCpp nodes.
+    let mut line: usize = 1;
+    for node in nodes {
+        if let TopNode::ExternCpp(ext) = node {
+            let _ = writeln!(out, "// @node {}", ext.id);
+            let _ = writeln!(out, "#line {line} \"{escaped_src}\"");
+            emit_extern_cpp_node(&mut out, ext);
+            out.push('\n');
+        }
+        line += 1;
+    }
+
+    // Emit all Fn node definitions with single-exit do { ... break; } while (false); lowering.
+    line = 1;
+    for node in nodes {
+        if let TopNode::Fn(f) = node {
+            let _ = writeln!(out, "// @node {}", f.id);
+            let _ = writeln!(out, "#line {line} \"{escaped_src}\"");
+            emit_fn_node(&mut ctx, &mut out, f, &escaped_src, line)?;
+            out.push('\n');
+        }
+        line += 1;
+    }
+
+    // Emit int main() shim if demo.main exists.
+    if let Some(TopNode::Fn(main_fn)) = nodes
+        .iter()
+        .find(|n| matches!(n, TopNode::Fn(f) if f.id == "demo.main" && f.inputs.is_empty()))
+    {
+        out.push_str("int main() {\n");
+        if main_fn.output.ty == Type::Unit {
+            out.push_str("    aion_fn_demo__main();\n");
+            out.push_str("    return 0;\n");
+        } else {
+            out.push_str("    return static_cast<int>(aion_fn_demo__main());\n");
+        }
+        out.push_str("}\n");
+    }
+
+    Ok(out)
+}
+
+/// Write runtime headers/sources and generated C++23 into `work_dir`, compile with
+/// `clang`/`clang++` honoring [`CodegenOptions`], and link with `mold`.
+pub fn build_native_executable_with_options(
+    nodes: &[TopNode],
+    source_name: &str,
+    out_exe: &Path,
+    work_dir: &Path,
+    opts: &CodegenOptions,
+) -> Result<PathBuf, String> {
+    let ctx = CppCtx::new(nodes, opts);
+    let needs_helpers = ctx.needs_helpers;
+    let cpp_src = emit_cpp23_with_options(nodes, source_name, opts)
+        .map_err(|diag| diag.to_json_capped())?;
+
+    fs::create_dir_all(work_dir)
+        .map_err(|e| format!("failed to create work_dir {}: {e}", work_dir.display()))?;
+
+    if let Some(parent) = out_exe.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create output dir {}: {e}", parent.display()))?;
+        }
+    }
+
+    let h_path = work_dir.join("aion_std_io.h");
+    let c_path = work_dir.join("aion_std_io.c");
+    let cpp_path = work_dir.join("generated.cpp");
+    let c_obj = work_dir.join("aion_std_io.o");
+    let cpp_obj = work_dir.join("generated.o");
+
+    fs::write(&h_path, RUNTIME_H_SOURCE)
+        .map_err(|e| format!("failed to write {}: {e}", h_path.display()))?;
+    fs::write(&c_path, RUNTIME_C_SOURCE)
+        .map_err(|e| format!("failed to write {}: {e}", c_path.display()))?;
+    if needs_helpers {
+        let hpp_path = work_dir.join("aion_rt_helpers.hpp");
+        fs::write(&hpp_path, RUNTIME_HELPERS_HPP_SOURCE)
+            .map_err(|e| format!("failed to write {}: {e}", hpp_path.display()))?;
+    }
+    fs::write(&cpp_path, cpp_src)
+        .map_err(|e| format!("failed to write {}: {e}", cpp_path.display()))?;
+
+    let opt_flag = match opts.opt_level.as_str() {
+        "O3" => "-O3",
+        _ => "-O2",
+    };
+
+    // Pass -ffp-contract=fast at TU scope only when every Fn node is Tier-1 reassociative.
+    let mut has_fn = false;
+    let mut all_reassoc_t1 = true;
+    for node in nodes {
+        if let TopNode::Fn(f) = node {
+            has_fn = true;
+            if opts.tier_for(&f.id) != CodegenTier::Tier1SmtProved || f.fp != "reassociative" {
+                all_reassoc_t1 = false;
+                break;
+            }
+        }
+    }
+    let fp_flag = if has_fn && all_reassoc_t1 {
+        "-ffp-contract=fast"
+    } else {
+        "-ffp-contract=off"
+    };
+
+    let mut c_cmd = Command::new("clang");
+    c_cmd.arg("-std=c17").arg(opt_flag);
+    if let Some(march) = opts.march.as_deref() {
+        c_cmd.arg(format!("-march={march}"));
+    }
+    c_cmd
+        .arg("-Wall")
+        .arg("-Wextra")
+        .arg("-Werror")
+        .arg("-I")
+        .arg(work_dir)
+        .arg("-c")
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&c_obj);
+    run_checked(&mut c_cmd, "clang.aion_std_io")?;
+
+    let mut cpp_cmd = Command::new("clang++");
+    cpp_cmd.arg("-std=c++23").arg(opt_flag).arg(fp_flag);
+    if let Some(march) = opts.march.as_deref() {
+        cpp_cmd.arg(format!("-march={march}"));
+    }
+    cpp_cmd
+        .arg("-Wall")
+        .arg("-Wextra")
+        .arg("-Werror")
+        .arg("-I")
+        .arg(work_dir)
+        .arg("-c")
+        .arg(&cpp_path)
+        .arg("-o")
+        .arg(&cpp_obj);
+    run_checked(&mut cpp_cmd, "clang++.generated")?;
+
+    let mut link_cmd = Command::new("clang++");
+    link_cmd
+        .arg("-fuse-ld=mold")
+        .arg(&cpp_obj)
+        .arg(&c_obj)
+        .arg("-o")
+        .arg(out_exe);
+    run_checked(&mut link_cmd, "clang++.link")?;
+
+    Ok(out_exe.to_path_buf())
+}
+
+fn run_checked(cmd: &mut Command, label: &str) -> Result<(), String> {
+    let output = cmd.output().map_err(|e| {
+        AionDiagnostic {
+            error_code: "CLANG_EXEC_ERROR".to_owned(),
+            node_id: label.to_owned(),
+            violated_clause_idx: -1,
+            minimal_counterexample_inputs: serde_json::Value::Null,
+            suggested_ast_repair_op: truncate_ascii_summary(&e.to_string(), 96),
+        }
+        .to_json_capped()
+    })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let summary = summarize_clang_stderr(&stderr, output.status.code());
+        let diag = AionDiagnostic {
+            error_code: "CLANG_COMPILE_ERROR".to_owned(),
+            node_id: label.to_owned(),
+            violated_clause_idx: -1,
+            minimal_counterexample_inputs: serde_json::Value::Null,
+            suggested_ast_repair_op: summary,
+        };
+        return Err(diag.to_json_capped());
+    }
+    Ok(())
+}
+
+fn summarize_clang_stderr(stderr: &str, exit_code: Option<i32>) -> String {
+    let stripped = strip_ansi_codes(stderr);
+    let picked = stripped
+        .lines()
+        .map(str::trim)
+        .find(|line| line.contains("error:") || line.contains("fatal error:"))
+        .or_else(|| stripped.lines().map(str::trim).find(|line| !line.is_empty()));
+    let msg = match picked {
+        Some(line) => line.to_owned(),
+        None => format!("exit {}", exit_code.unwrap_or(-1)),
+    };
+    truncate_ascii_summary(&msg, 120)
+}
+
+fn strip_ansi_codes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            if let Some(next) = chars.next() {
+                if next == '[' {
+                    for esc_ch in chars.by_ref() {
+                        if esc_ch.is_ascii_alphabetic() {
+                            break;
+                        }
+                    }
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn truncate_ascii_summary(s: &str, max_bytes: usize) -> String {
+    let mut end = 0;
+    for (idx, ch) in s.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    s[..end].to_owned()
+}
+
+fn scan_type(ty: &Type, needs_helpers: &mut bool, needs_std_io: &mut bool) {
+    match ty {
+        Type::Slice { elem } | Type::SliceMut { elem } => {
+            if elem.as_ref() == &Type::U8 {
+                *needs_std_io = true;
+            } else {
+                *needs_helpers = true;
+            }
+        }
+        Type::Array { elem, .. } => scan_type(elem, needs_helpers, needs_std_io),
+        _ => {}
+    }
+}
+
+fn scan_expr(expr: &Expr, needs_helpers: &mut bool, needs_std_io: &mut bool) {
+    match expr {
+        Expr::SliceView { .. } | Expr::IndexGet { .. } => {
+            *needs_helpers = true;
+        }
+        Expr::SetMut {
+            index, val, body, ..
+        } => {
+            if let Some(idx) = index {
+                *needs_helpers = true;
+                scan_expr(idx, needs_helpers, needs_std_io);
+            }
+            scan_expr(val, needs_helpers, needs_std_io);
+            scan_expr(body, needs_helpers, needs_std_io);
+        }
+        Expr::ScalarAlu {
+            op,
+            ty,
+            args,
+            overflow,
+            ..
+        } => {
+            let wraps = overflow.as_deref() == Some("wrap");
+            if is_int_type(ty) {
+                match op.as_str() {
+                    "add" | "sub" | "mul" | "neg" if !wraps => *needs_helpers = true,
+                    "div_s" | "rem_s" | "div_u" | "rem_u" => *needs_helpers = true,
+                    "shl" | "shr_u" | "shr_s" if !wraps => *needs_helpers = true,
+                    "abs" if is_signed_int_type(ty) && !wraps => *needs_helpers = true,
+                    _ => {}
+                }
+            }
+            for a in args {
+                scan_expr(a, needs_helpers, needs_std_io);
+            }
+        }
+        Expr::ArrayLit { elem, elems, .. } => {
+            scan_type(elem, needs_helpers, needs_std_io);
+            for e in elems {
+                scan_expr(e, needs_helpers, needs_std_io);
+            }
+        }
+        Expr::Call { args, .. } => {
+            for a in args {
+                scan_expr(a, needs_helpers, needs_std_io);
+            }
+        }
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            scan_expr(cond, needs_helpers, needs_std_io);
+            scan_expr(then_branch, needs_helpers, needs_std_io);
+            if let Some(eb) = else_branch {
+                scan_expr(eb, needs_helpers, needs_std_io);
+            }
+        }
+        Expr::Let { ty, val, body, .. } => {
+            scan_type(ty, needs_helpers, needs_std_io);
+            scan_expr(val, needs_helpers, needs_std_io);
+            scan_expr(body, needs_helpers, needs_std_io);
+        }
+        Expr::Return(inner) | Expr::Assert(inner) => {
+            scan_expr(inner, needs_helpers, needs_std_io);
+        }
+        Expr::Seq { stmts, tail } => {
+            for s in stmts {
+                scan_expr(s, needs_helpers, needs_std_io);
+            }
+            if let Some(t) = tail {
+                scan_expr(t, needs_helpers, needs_std_io);
+            }
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, e) in fields {
+                scan_expr(e, needs_helpers, needs_std_io);
+            }
+        }
+        Expr::Field { base, .. } => scan_expr(base, needs_helpers, needs_std_io),
+        Expr::EnumLit { payload, .. } => {
+            if let Some(p) = payload {
+                scan_expr(p, needs_helpers, needs_std_io);
+            }
+        }
+        Expr::Match { scrutinee, arms } => {
+            scan_expr(scrutinee, needs_helpers, needs_std_io);
+            for a in arms {
+                scan_expr(&a.body, needs_helpers, needs_std_io);
+            }
+        }
+        Expr::ForRange {
+            ty,
+            start,
+            end,
+            step,
+            body,
+            ..
+        } => {
+            scan_type(ty, needs_helpers, needs_std_io);
+            scan_expr(start, needs_helpers, needs_std_io);
+            scan_expr(end, needs_helpers, needs_std_io);
+            if let Some(s) = step {
+                scan_expr(s, needs_helpers, needs_std_io);
+            }
+            scan_expr(body, needs_helpers, needs_std_io);
+        }
+        Expr::While { cond, body, .. } => {
+            scan_expr(cond, needs_helpers, needs_std_io);
+            scan_expr(body, needs_helpers, needs_std_io);
+        }
+        Expr::Unit | Expr::Ref(_) | Expr::Lit(_) | Expr::ByteLit(_) | Expr::Break | Expr::Continue | Expr::Unreachable => {}
+    }
+}
+
+fn emit_struct_decl(out: &mut String, ctx: &CppCtx<'_>, s: &StructDecl) {
+    let name = mangle_type_name(&s.id);
+    let min_field_align = s
+        .fields
+        .iter()
+        .map(|f| ctx.natural_align(&f.ty))
+        .max()
+        .unwrap_or(1);
+    let _ = writeln!(out, "// @node {}", s.id);
+    if s.align > min_field_align && s.align > 1 {
+        let _ = writeln!(out, "struct alignas({}) {name} {{", s.align);
+    } else {
+        let _ = writeln!(out, "struct {name} {{");
+    }
+    for f in &s.fields {
+        let _ = writeln!(out, "    {} {}{{}};", cpp_type(&f.ty), mangle_var(&f.name));
+    }
+    out.push_str("};\n");
+}
+
+fn emit_enum_decl(out: &mut String, e: &EnumDecl) {
+    let name = mangle_type_name(&e.id);
+    let tag_ty = cpp_type(&e.tag_type);
+    let has_payload = e.variants.iter().any(|v| v.payload.is_some());
+
+    let _ = writeln!(out, "// @node {}", e.id);
+    let _ = writeln!(out, "struct {name} {{");
+    let _ = writeln!(out, "    enum class Tag : {tag_ty} {{");
+    for v in &e.variants {
+        let v_name = mangle_var(&v.name);
+        let tag_lit = format_enum_tag_lit(v.tag, &e.tag_type);
+        let _ = writeln!(out, "        {v_name} = {tag_lit},");
+    }
+    out.push_str("    };\n");
+    out.push_str("    Tag tag{};\n");
+    if has_payload {
+        out.push_str("    union {\n");
+        for v in &e.variants {
+            if let Some(p_ty) = &v.payload {
+                let _ = writeln!(
+                    out,
+                    "        {} {};",
+                    cpp_type(p_ty),
+                    mangle_var(&v.name)
+                );
+            }
+        }
+        out.push_str("    } payload{};\n");
+    }
+    out.push_str("};\n");
+}
+
+fn format_enum_tag_lit(tag: i64, tag_type: &Type) -> String {
+    match tag_type {
+        Type::I32 => {
+            if tag == i32::MIN as i64 {
+                "(-INT32_C(2147483647) - 1)".to_owned()
+            } else if tag < 0 {
+                format!("-INT32_C({})", (tag as i32).unsigned_abs())
+            } else {
+                format!("INT32_C({tag})")
+            }
+        }
+        Type::I64 => {
+            if tag == i64::MIN {
+                "(-INT64_C(9223372036854775807) - 1)".to_owned()
+            } else if tag < 0 {
+                format!("-INT64_C({})", tag.unsigned_abs())
+            } else {
+                format!("INT64_C({tag})")
+            }
+        }
+        Type::U64 => format!("UINT64_C({})", tag as u64),
+        Type::U32 => format!("UINT32_C({})", tag as u32),
+        _ => format!("static_cast<{}>({tag})", cpp_type(tag_type)),
+    }
+}
+
+fn emit_extern_cpp_node(out: &mut String, ext: &ExternCppNode) {
+    let ret_ty = cpp_type(&ext.output.ty);
+    let params_decl = ext
+        .inputs
+        .iter()
+        .map(|p| format!("{} {}", cpp_type(&p.ty), mangle_var(&p.name)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let params_wrapper = ext
+        .inputs
+        .iter()
+        .map(|p| {
+            format!(
+                "[[maybe_unused]] {} {}",
+                cpp_type(&p.ty),
+                mangle_var(&p.name)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let args = ext
+        .inputs
+        .iter()
+        .map(|p| mangle_var(&p.name))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let wrapper_name = mangle_fn_id(&ext.id);
+    // Match C linkage declaration without adding noexcept so it remains identical to aion_std_io.h.
+    let _ = writeln!(out, "extern \"C\" {ret_ty} {}({params_decl});", ext.symbol);
+    let _ = writeln!(out, "inline {ret_ty} {wrapper_name}({params_wrapper}) noexcept {{");
+    if ext.mxcsr_guard {
+        out.push_str("    [[maybe_unused]] aion_rt::mxcsr_guard __mxcsr{};\n");
+    }
+    if ext.vzeroupper {
+        out.push_str("    [[maybe_unused]] aion_rt::vzeroupper_guard __vzu{};\n");
+    }
+    out.push_str("#if defined(__cpp_exceptions)\n");
+    out.push_str("    try {\n");
+    if ext.output.ty == Type::Unit {
+        let _ = writeln!(out, "        {}({args});", ext.symbol);
+        out.push_str("    } catch (...) {\n");
+        out.push_str("        __builtin_trap();\n");
+        out.push_str("    }\n");
+    } else {
+        let _ = writeln!(out, "        return {}({args});", ext.symbol);
+        out.push_str("    } catch (...) {\n");
+        if is_signed_int_type(&ext.output.ty) {
+            let _ = writeln!(out, "        return static_cast<{ret_ty}>(-1);");
+        } else {
+            let _ = writeln!(out, "        return {ret_ty}{{}};");
+        }
+        out.push_str("    }\n");
+    }
+    out.push_str("#else\n");
+    if ext.output.ty == Type::Unit {
+        let _ = writeln!(out, "    {}({args});", ext.symbol);
+    } else {
+        let _ = writeln!(out, "    return {}({args});", ext.symbol);
+    }
+    out.push_str("#endif\n");
+    out.push_str("}\n");
+}
+
+fn format_fn_signature(f: &FnNode) -> String {
+    let ret_ty = cpp_type(&f.output.ty);
+    let fn_name = mangle_fn_id(&f.id);
+    let params = f
+        .inputs
+        .iter()
+        .map(|p| {
+            format!(
+                "[[maybe_unused]] {} {}",
+                cpp_type(&p.ty),
+                mangle_var(&p.name)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("inline {ret_ty} {fn_name}({params})")
+}
+
+fn emit_fn_node(
+    ctx: &mut CppCtx<'_>,
+    out: &mut String,
+    f: &FnNode,
+    escaped_src: &str,
+    line: usize,
+) -> Result<(), AionDiagnostic> {
+    let tier = ctx.opts.tier_for(&f.id);
+    let sig = format_fn_signature(f);
+    let is_unit = f.output.ty == Type::Unit;
+    let has_loop = contains_loop(&f.body);
+
+    let mut env: Vec<(String, Type)> = f
+        .inputs
+        .iter()
+        .map(|p| (p.name.clone(), p.ty.clone()))
+        .collect();
+
+    let _ = writeln!(out, "{sig} noexcept {{");
+    if tier == CodegenTier::Tier1SmtProved && f.fp == "reassociative" {
+        out.push_str("#if defined(__clang__)\n");
+        out.push_str("#pragma clang fp contract(fast)\n");
+        out.push_str("#endif\n");
+    }
+
+    // Bind __restrict pointer aliases for disjoint SliceMut params on Tier-1.
+    if tier == CodegenTier::Tier1SmtProved {
+        for p in &f.inputs {
+            if let Type::SliceMut { elem } = &p.ty {
+                let elem_cpp = cpp_type(elem);
+                let pname = mangle_var(&p.name);
+                let _ = writeln!(
+                    out,
+                    "    [[maybe_unused]] {elem_cpp}* __restrict __rptr_{pname} = {pname}.ptr;"
+                );
+            }
+        }
+    }
+
+    // Emit @requires checks according to tier.
+    for req in &f.requires {
+        let req_cpp = emit_expr(ctx, &f.id, tier, req, &env)?;
+        match tier {
+            CodegenTier::Tier1SmtProved => {
+                let _ = writeln!(out, "    [[assume({req_cpp})]];");
+            }
+            CodegenTier::Tier2FuzzSanitized => {
+                let _ = writeln!(out, "    if (!({req_cpp})) __builtin_trap();");
+            }
+        }
+    }
+
+    if !is_unit {
+        let ret_ty = cpp_type(&f.output.ty);
+        let _ = writeln!(out, "    {ret_ty} __aion_ret{{}};");
+    }
+    if has_loop {
+        out.push_str("    [[maybe_unused]] bool __returning = false;\n");
+    }
+    out.push_str("    do {\n");
+    let _ = writeln!(out, "#line {line} \"{escaped_src}\"");
+    emit_stmt(ctx, out, &f.id, tier, &f.body, !is_unit, true, 0, 2, &mut env)?;
+    out.push_str("    } while (false);\n");
+
+    // Emit @ensures checks according to tier.
+    if !f.ensures.is_empty() {
+        let mut ens_env = env.clone();
+        if !is_unit {
+            let ret_ty = cpp_type(&f.output.ty);
+            let out_var = mangle_var(&f.output.name);
+            let _ = writeln!(
+                out,
+                "    [[maybe_unused]] const {ret_ty}& {out_var} = __aion_ret;"
+            );
+            ens_env.push((f.output.name.clone(), f.output.ty.clone()));
+        }
+        for ens in &f.ensures {
+            let ens_cpp = emit_expr(ctx, &f.id, tier, ens, &ens_env)?;
+            match tier {
+                CodegenTier::Tier1SmtProved => {
+                    let _ = writeln!(out, "    [[assume({ens_cpp})]];");
+                }
+                CodegenTier::Tier2FuzzSanitized => {
+                    let _ = writeln!(out, "    if (!({ens_cpp})) __builtin_trap();");
+                }
+            }
+        }
+    }
+
+    if !is_unit {
+        out.push_str("    return __aion_ret;\n");
+    }
+    out.push_str("}\n");
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_stmt(
+    ctx: &mut CppCtx<'_>,
+    out: &mut String,
+    fn_id: &str,
+    tier: CodegenTier,
+    expr: &Expr,
+    has_ret: bool,
+    is_tail: bool,
+    loop_depth: usize,
+    indent: usize,
+    env: &mut Vec<(String, Type)>,
+) -> Result<(), AionDiagnostic> {
+    let pad = "    ".repeat(indent);
+    match expr {
+        Expr::Unit => Ok(()),
+        Expr::Let {
+            name,
+            is_mut,
+            ty,
+            val,
+            body,
+        } => {
+            let val_cpp = emit_expr(ctx, fn_id, tier, val, env)?;
+            if *ty == Type::Unit {
+                if !matches!(val.as_ref(), Expr::Unit) {
+                    let _ = writeln!(out, "{pad}static_cast<void>({val_cpp});");
+                }
+            } else {
+                let var_name = mangle_var(name);
+                let ty_cpp = cpp_type(ty);
+                let mut_kw = if *is_mut { "" } else { "const " };
+                let _ = writeln!(
+                    out,
+                    "{pad}[[maybe_unused]] {mut_kw}{ty_cpp} {var_name} = {val_cpp};"
+                );
+                env.push((name.clone(), ty.clone()));
+            }
+            if !matches!(body.as_ref(), Expr::Unit) {
+                emit_stmt(ctx, out, fn_id, tier, body, has_ret, is_tail, loop_depth, indent, env)?;
+            }
+            if *ty != Type::Unit {
+                env.pop();
+            }
+            Ok(())
+        }
+        Expr::SetMut {
+            target,
+            field,
+            index,
+            val,
+            body,
+        } => {
+            let target_cpp = mangle_var(target);
+            let lhs = match field {
+                Some(f) => format!("{target_cpp}.{}", mangle_var(f)),
+                None => target_cpp,
+            };
+            let val_cpp = emit_expr(ctx, fn_id, tier, val, env)?;
+            if let Some(idx_expr) = index {
+                let idx_cpp = emit_expr(ctx, fn_id, tier, idx_expr, env)?;
+                let check = matches!(tier, CodegenTier::Tier2FuzzSanitized);
+                let _ = writeln!(
+                    out,
+                    "{pad}aion_rt::index_set<{check}>({lhs}, static_cast<std::size_t>({idx_cpp}), {val_cpp});"
+                );
+            } else {
+                let _ = writeln!(out, "{pad}{lhs} = {val_cpp};");
+            }
+            if !matches!(body.as_ref(), Expr::Unit) {
+                emit_stmt(ctx, out, fn_id, tier, body, has_ret, is_tail, loop_depth, indent, env)?;
+            }
+            Ok(())
+        }
+        Expr::Return(inner) => {
+            if has_ret {
+                let inner_cpp = emit_expr(ctx, fn_id, tier, inner, env)?;
+                let _ = writeln!(out, "{pad}__aion_ret = {inner_cpp};");
+            } else if !matches!(inner.as_ref(), Expr::Unit) {
+                let inner_cpp = emit_expr(ctx, fn_id, tier, inner, env)?;
+                let _ = writeln!(out, "{pad}static_cast<void>({inner_cpp});");
+            }
+            if loop_depth > 0 {
+                let _ = writeln!(out, "{pad}__returning = true;");
+            }
+            let _ = writeln!(out, "{pad}break;");
+            Ok(())
+        }
+        Expr::Break => {
+            let _ = writeln!(out, "{pad}break;");
+            Ok(())
+        }
+        Expr::Continue => {
+            let _ = writeln!(out, "{pad}continue;");
+            Ok(())
+        }
+        Expr::Assert(cond) => {
+            let cond_cpp = emit_expr(ctx, fn_id, tier, cond, env)?;
+            match tier {
+                CodegenTier::Tier1SmtProved => {
+                    let _ = writeln!(out, "{pad}[[assume({cond_cpp})]];");
+                }
+                CodegenTier::Tier2FuzzSanitized => {
+                    let _ = writeln!(out, "{pad}if (!({cond_cpp})) __builtin_trap();");
+                }
+            }
+            Ok(())
+        }
+        Expr::Unreachable => {
+            match tier {
+                CodegenTier::Tier1SmtProved => {
+                    let _ = writeln!(out, "{pad}__builtin_unreachable();");
+                }
+                CodegenTier::Tier2FuzzSanitized => {
+                    let _ = writeln!(out, "{pad}__builtin_trap();");
+                }
+            }
+            Ok(())
+        }
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            let cond_cpp = emit_expr(ctx, fn_id, tier, cond, env)?;
+            let _ = writeln!(out, "{pad}if ({cond_cpp}) {{");
+            emit_stmt(
+                ctx,
+                out,
+                fn_id,
+                tier,
+                then_branch,
+                has_ret,
+                is_tail,
+                loop_depth,
+                indent + 1,
+                env,
+            )?;
+            if let Some(else_br) = else_branch {
+                let _ = writeln!(out, "{pad}}} else {{");
+                emit_stmt(
+                    ctx,
+                    out,
+                    fn_id,
+                    tier,
+                    else_br,
+                    has_ret,
+                    is_tail,
+                    loop_depth,
+                    indent + 1,
+                    env,
+                )?;
+            }
+            let _ = writeln!(out, "{pad}}}");
+            Ok(())
+        }
+        Expr::Match { scrutinee, arms } => {
+            emit_match_stmt(
+                ctx,
+                out,
+                fn_id,
+                tier,
+                scrutinee,
+                arms,
+                has_ret,
+                is_tail,
+                loop_depth,
+                indent,
+                env,
+            )
+        }
+        Expr::ForRange {
+            var,
+            ty,
+            start,
+            end,
+            step,
+            unroll,
+            body,
+            ..
+        } => {
+            emit_for_range_stmt(
+                ctx,
+                out,
+                fn_id,
+                tier,
+                var,
+                ty,
+                start,
+                end,
+                step.as_deref(),
+                *unroll,
+                body,
+                has_ret,
+                loop_depth,
+                indent,
+                env,
+            )
+        }
+        Expr::While {
+            max_iters,
+            cond,
+            body,
+            ..
+        } => {
+            let fuel_name = if loop_depth == 0 {
+                "__fuel".to_owned()
+            } else {
+                format!("__fuel_{loop_depth}")
+            };
+            let fuel_val = if *max_iters > 0 {
+                (*max_iters).min(WHILE_FUEL_CAP)
+            } else {
+                WHILE_FUEL_CAP
+            };
+            let cond_cpp = emit_expr(ctx, fn_id, tier, cond, env)?;
+            if tier == CodegenTier::Tier2FuzzSanitized {
+                let _ = writeln!(out, "{pad}std::uint32_t {fuel_name} = {fuel_val}u;");
+            }
+            let _ = writeln!(out, "{pad}while ({cond_cpp}) {{");
+            if tier == CodegenTier::Tier2FuzzSanitized {
+                let _ = writeln!(
+                    out,
+                    "{pad}    if ({fuel_name} == 0u) __builtin_trap();"
+                );
+                let _ = writeln!(out, "{pad}    --{fuel_name};");
+            }
+            emit_stmt(
+                ctx,
+                out,
+                fn_id,
+                tier,
+                body,
+                has_ret,
+                false,
+                loop_depth + 1,
+                indent + 1,
+                env,
+            )?;
+            let _ = writeln!(out, "{pad}}}");
+            let _ = writeln!(out, "{pad}if (__returning) break;");
+            Ok(())
+        }
+        Expr::Seq { stmts, tail } => {
+            for stmt in stmts {
+                emit_stmt(
+                    ctx,
+                    out,
+                    fn_id,
+                    tier,
+                    stmt,
+                    has_ret,
+                    false,
+                    loop_depth,
+                    indent,
+                    env,
+                )?;
+            }
+            if let Some(tail_expr) = tail {
+                emit_stmt(
+                    ctx,
+                    out,
+                    fn_id,
+                    tier,
+                    tail_expr,
+                    has_ret,
+                    is_tail,
+                    loop_depth,
+                    indent,
+                    env,
+                )?;
+            }
+            Ok(())
+        }
+        other => {
+            let val_cpp = emit_expr(ctx, fn_id, tier, other, env)?;
+            if is_tail && has_ret {
+                let _ = writeln!(out, "{pad}__aion_ret = {val_cpp};");
+                if loop_depth > 0 {
+                    let _ = writeln!(out, "{pad}__returning = true;");
+                }
+                let _ = writeln!(out, "{pad}break;");
+            } else {
+                let _ = writeln!(out, "{pad}static_cast<void>({val_cpp});");
+            }
+            Ok(())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_for_range_stmt(
+    ctx: &mut CppCtx<'_>,
+    out: &mut String,
+    fn_id: &str,
+    tier: CodegenTier,
+    var: &str,
+    ty: &Type,
+    start: &Expr,
+    end: &Expr,
+    step: Option<&Expr>,
+    unroll: Option<u32>,
+    body: &Expr,
+    has_ret: bool,
+    loop_depth: usize,
+    indent: usize,
+    env: &mut Vec<(String, Type)>,
+) -> Result<(), AionDiagnostic> {
+    let pad = "    ".repeat(indent);
+    let ty_cpp = cpp_type(ty);
+    let var_cpp = mangle_var(var);
+    let start_cpp = emit_expr(ctx, fn_id, tier, start, env)?;
+    let end_cpp = emit_expr(ctx, fn_id, tier, end, env)?;
+    let start_tmp = ctx.fresh_tmp("start");
+    let end_tmp = ctx.fresh_tmp("end");
+
+    let _ = writeln!(out, "{pad}{{");
+    let inner_pad = "    ".repeat(indent + 1);
+    let _ = writeln!(out, "{inner_pad}const {ty_cpp} {start_tmp} = {start_cpp};");
+    let _ = writeln!(out, "{inner_pad}const {ty_cpp} {end_tmp} = {end_cpp};");
+
+    if let Some(step_expr) = step {
+        let step_cpp = emit_expr(ctx, fn_id, tier, step_expr, env)?;
+        let step_tmp = ctx.fresh_tmp("step");
+        let done_tmp = ctx.fresh_tmp("done");
+        let ut = unsigned_equiv_type(ty);
+        let _ = writeln!(out, "{inner_pad}const {ty_cpp} {step_tmp} = {step_cpp};");
+        match tier {
+            CodegenTier::Tier1SmtProved => {
+                let _ = writeln!(
+                    out,
+                    "{inner_pad}[[assume({step_tmp} != static_cast<{ty_cpp}>(0))]];"
+                );
+            }
+            CodegenTier::Tier2FuzzSanitized => {
+                let _ = writeln!(
+                    out,
+                    "{inner_pad}if ({step_tmp} == static_cast<{ty_cpp}>(0)) __builtin_trap();"
+                );
+            }
+        }
+        let _ = writeln!(out, "{inner_pad}bool {done_tmp} = false;");
+        if let Some(n) = unroll {
+            if n > 0 {
+                let _ = writeln!(out, "#if defined(__clang__)");
+                let _ = writeln!(out, "{inner_pad}#pragma clang loop unroll_count({n})");
+                let _ = writeln!(out, "#endif");
+            }
+        }
+        if is_signed_int_type(ty) {
+            let _ = writeln!(
+                out,
+                "{inner_pad}for ({ty_cpp} {var_cpp} = {start_tmp}; !{done_tmp} && ({step_tmp} > static_cast<{ty_cpp}>(0) ? ({var_cpp} < {end_tmp}) : ({var_cpp} > {end_tmp})); ({step_tmp} > static_cast<{ty_cpp}>(0) ? (static_cast<{ut}>(static_cast<{ut}>({end_tmp}) - static_cast<{ut}>({var_cpp})) > static_cast<{ut}>({step_tmp}) ? static_cast<void>({var_cpp} = static_cast<{ty_cpp}>(static_cast<{ut}>({var_cpp}) + static_cast<{ut}>({step_tmp}))) : static_cast<void>({done_tmp} = true)) : (static_cast<{ut}>(static_cast<{ut}>({var_cpp}) - static_cast<{ut}>({end_tmp})) > static_cast<{ut}>(static_cast<{ut}>(0) - static_cast<{ut}>({step_tmp})) ? static_cast<void>({var_cpp} = static_cast<{ty_cpp}>(static_cast<{ut}>({var_cpp}) + static_cast<{ut}>({step_tmp}))) : static_cast<void>({done_tmp} = true)))) {{"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "{inner_pad}for ({ty_cpp} {var_cpp} = {start_tmp}; !{done_tmp} && ({var_cpp} < {end_tmp}); static_cast<{ut}>({end_tmp} - {var_cpp}) > {step_tmp} ? static_cast<void>({var_cpp} = static_cast<{ty_cpp}>({var_cpp} + {step_tmp})) : static_cast<void>({done_tmp} = true)) {{"
+            );
+        }
+    } else {
+        if let Some(n) = unroll {
+            if n > 0 {
+                let _ = writeln!(out, "#if defined(__clang__)");
+                let _ = writeln!(out, "{inner_pad}#pragma clang loop unroll_count({n})");
+                let _ = writeln!(out, "#endif");
+            }
+        }
+        let _ = writeln!(
+            out,
+            "{inner_pad}for ({ty_cpp} {var_cpp} = {start_tmp}; {var_cpp} < {end_tmp}; ++{var_cpp}) {{"
+        );
+    }
+
+    env.push((var.to_owned(), ty.clone()));
+    emit_stmt(
+        ctx,
+        out,
+        fn_id,
+        tier,
+        body,
+        has_ret,
+        false,
+        loop_depth + 1,
+        indent + 2,
+        env,
+    )?;
+    env.pop();
+
+    let _ = writeln!(out, "{inner_pad}}}");
+    let _ = writeln!(out, "{pad}}}");
+    let _ = writeln!(out, "{pad}if (__returning) break;");
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_match_stmt(
+    ctx: &mut CppCtx<'_>,
+    out: &mut String,
+    fn_id: &str,
+    tier: CodegenTier,
+    scrutinee: &Expr,
+    arms: &[aion_ir::MatchArm],
+    has_ret: bool,
+    is_tail: bool,
+    loop_depth: usize,
+    indent: usize,
+    env: &mut Vec<(String, Type)>,
+) -> Result<(), AionDiagnostic> {
+    // Always lower Match via if / else if / else — NEVER C++ switch (so break is never hijacked).
+    let pad = "    ".repeat(indent);
+    let inner_pad = "    ".repeat(indent + 1);
+    let scrut_ty = ctx.infer_type(scrutinee, env);
+    let scrut_cpp = emit_expr(ctx, fn_id, tier, scrutinee, env)?;
+    let scrut_var = ctx.fresh_tmp("match");
+    let scrut_decl_ty = match &scrut_ty {
+        Some(t) if *t != Type::Unit => cpp_type(t),
+        _ => "auto".to_owned(),
+    };
+
+    let _ = writeln!(out, "{pad}{{");
+    let _ = writeln!(
+        out,
+        "{inner_pad}[[maybe_unused]] const {scrut_decl_ty} {scrut_var} = {scrut_cpp};"
+    );
+
+    let mut emitted_any = false;
+    let mut has_irrefutable = false;
+    for arm in arms {
+        let mut conds = Vec::new();
+        let mut bindings = Vec::new();
+        let mut arm_env = env.clone();
+        compile_pattern(
+            ctx,
+            &arm.pat,
+            &scrut_var,
+            scrut_ty.as_ref(),
+            &mut conds,
+            &mut bindings,
+            &mut arm_env,
+        )?;
+
+        if conds.is_empty() {
+            has_irrefutable = true;
+            if emitted_any {
+                let _ = writeln!(out, "{inner_pad}}} else {{");
+            } else {
+                let _ = writeln!(out, "{inner_pad}{{");
+            }
+        } else {
+            let cond_expr = conds.join(" && ");
+            if emitted_any {
+                let _ = writeln!(out, "{inner_pad}}} else if ({cond_expr}) {{");
+            } else {
+                let _ = writeln!(out, "{inner_pad}if ({cond_expr}) {{");
+            }
+        }
+        emitted_any = true;
+
+        for (b_name, b_ty_cpp, b_expr) in bindings {
+            let _ = writeln!(
+                out,
+                "{inner_pad}    [[maybe_unused]] const {b_ty_cpp} {b_name} = {b_expr};"
+            );
+        }
+        emit_stmt(
+            ctx,
+            out,
+            fn_id,
+            tier,
+            &arm.body,
+            has_ret,
+            is_tail,
+            loop_depth,
+            indent + 2,
+            &mut arm_env,
+        )?;
+        if has_irrefutable {
+            break;
+        }
+    }
+
+    if emitted_any {
+        if !has_irrefutable {
+            let _ = writeln!(out, "{inner_pad}}} else {{");
+            match tier {
+                CodegenTier::Tier1SmtProved => {
+                    let _ = writeln!(out, "{inner_pad}    __builtin_unreachable();");
+                }
+                CodegenTier::Tier2FuzzSanitized => {
+                    let _ = writeln!(out, "{inner_pad}    __builtin_trap();");
+                }
+            }
+        }
+        let _ = writeln!(out, "{inner_pad}}}");
+    }
+    let _ = writeln!(out, "{pad}}}");
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_pattern(
+    ctx: &CppCtx<'_>,
+    pat: &Pattern,
+    target_cpp: &str,
+    target_ty: Option<&Type>,
+    conds: &mut Vec<String>,
+    bindings: &mut Vec<(String, String, String)>,
+    env: &mut Vec<(String, Type)>,
+) -> Result<(), AionDiagnostic> {
+    match pat {
+        Pattern::Wild => Ok(()),
+        Pattern::Bind(name) => {
+            let ty_cpp = match target_ty {
+                Some(t) => {
+                    env.push((name.clone(), t.clone()));
+                    cpp_type(t)
+                }
+                None => "auto".to_owned(),
+            };
+            bindings.push((mangle_var(name), ty_cpp, target_cpp.to_owned()));
+            Ok(())
+        }
+        Pattern::Lit(lit) => {
+            conds.push(format!("({target_cpp} == {})", emit_scalar_lit(lit)));
+            Ok(())
+        }
+        Pattern::Enum {
+            enum_id,
+            variant,
+            payload,
+        } => {
+            let e_cpp = mangle_type_name(enum_id);
+            let v_cpp = mangle_var(variant);
+            conds.push(format!("({target_cpp}.tag == {e_cpp}::Tag::{v_cpp})"));
+            if let Some(sub_pat) = payload {
+                let p_ty = ctx.enums.get(enum_id.as_str()).and_then(|e| {
+                    e.variants
+                        .iter()
+                        .find(|v| v.name == *variant)
+                        .and_then(|v| v.payload.as_ref())
+                });
+                let sub_target = format!("{target_cpp}.payload.{v_cpp}");
+                compile_pattern(ctx, sub_pat, &sub_target, p_ty, conds, bindings, env)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn emit_expr(
+    ctx: &mut CppCtx<'_>,
+    fn_id: &str,
+    tier: CodegenTier,
+    expr: &Expr,
+    env: &[(String, Type)],
+) -> Result<String, AionDiagnostic> {
+    match expr {
+        Expr::Unit => Ok("void()".to_owned()),
+        Expr::Ref(name) => Ok(mangle_var(name)),
+        Expr::Lit(lit) => Ok(emit_scalar_lit(lit)),
+        Expr::ByteLit(bytes) => {
+            let items = bytes
+                .iter()
+                .map(|b| b.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            Ok(format!("std::array<std::uint8_t, {}>{{{items}}}", bytes.len()))
+        }
+        Expr::ArrayLit { elem, len, elems } => {
+            let mut rendered = Vec::with_capacity(elems.len());
+            for e in elems {
+                rendered.push(emit_expr(ctx, fn_id, tier, e, env)?);
+            }
+            Ok(format!(
+                "std::array<{}, {len}>{{{}}}",
+                cpp_type(elem),
+                rendered.join(", ")
+            ))
+        }
+        Expr::Call { callee, args, .. } => {
+            let mut rendered = Vec::with_capacity(args.len());
+            for a in args {
+                rendered.push(emit_expr(ctx, fn_id, tier, a, env)?);
+            }
+            Ok(format!("{}({})", mangle_fn_id(callee), rendered.join(", ")))
+        }
+        Expr::SliceView {
+            base,
+            offset,
+            len,
+            is_mut,
+            elem_type,
+        } => {
+            let base_cpp = emit_expr(ctx, fn_id, tier, base, env)?;
+            let off_cpp = emit_expr(ctx, fn_id, tier, offset, env)?;
+            let len_cpp = emit_expr(ctx, fn_id, tier, len, env)?;
+            let inferred_elem = elem_type.clone().or_else(|| match ctx.infer_type(base, env) {
+                Some(Type::Array { elem, .. })
+                | Some(Type::Slice { elem })
+                | Some(Type::SliceMut { elem }) => Some(*elem),
+                _ => None,
+            });
+            let is_u8 = matches!(inferred_elem, None | Some(Type::U8));
+            let helper = match (is_u8, *is_mut) {
+                (true, false) => "aion_rt::slice_const_u8".to_owned(),
+                (true, true) => "aion_rt::slice_mut_u8".to_owned(),
+                (false, false) => {
+                    let t = cpp_type(inferred_elem.as_ref().unwrap_or(&Type::U8));
+                    format!("aion_rt::slice_const<{t}>")
+                }
+                (false, true) => {
+                    let t = cpp_type(inferred_elem.as_ref().unwrap_or(&Type::U8));
+                    format!("aion_rt::slice_mut<{t}>")
+                }
+            };
+            Ok(format!(
+                "{helper}({base_cpp}, static_cast<std::size_t>({off_cpp}), static_cast<std::size_t>({len_cpp}))"
+            ))
+        }
+        Expr::StructLit { struct_id, fields } => {
+            let decl = ctx.structs.get(struct_id.as_str()).ok_or_else(|| {
+                codegen_diag(
+                    "E_CODEGEN_UNKNOWN_STRUCT",
+                    fn_id,
+                    &format!("declare struct '{struct_id}'"),
+                )
+            })?;
+            let mut inits = Vec::with_capacity(decl.fields.len());
+            for f_decl in &decl.fields {
+                let (_, val_expr) = fields
+                    .iter()
+                    .find(|(fname, _)| fname == &f_decl.name)
+                    .ok_or_else(|| {
+                        codegen_diag(
+                            "E_CODEGEN_MISSING_FIELD",
+                            fn_id,
+                            &format!("supply field '{}' for struct '{struct_id}'", f_decl.name),
+                        )
+                    })?;
+                let val_cpp = emit_expr(ctx, fn_id, tier, val_expr, env)?;
+                inits.push(format!(".{} = {val_cpp}", mangle_var(&f_decl.name)));
+            }
+            Ok(format!("{}{{{}}}", mangle_type_name(struct_id), inits.join(", ")))
+        }
+        Expr::Field { base, name } => {
+            let base_ty = ctx.infer_type(base, env);
+            let base_cpp = emit_expr(ctx, fn_id, tier, base, env)?;
+            if name == "len" {
+                match base_ty {
+                    Some(Type::Array { .. }) => {
+                        return Ok(format!("static_cast<std::uint64_t>(({base_cpp}).size())"));
+                    }
+                    Some(Type::Slice { .. }) | Some(Type::SliceMut { .. }) => {
+                        return Ok(format!("static_cast<std::uint64_t>(({base_cpp}).len)"));
+                    }
+                    _ => {}
+                }
+            }
+            Ok(format!("({base_cpp}).{}", mangle_var(name)))
+        }
+        Expr::EnumLit {
+            enum_id,
+            variant,
+            payload,
+        } => {
+            let e_cpp = mangle_type_name(enum_id);
+            let v_cpp = mangle_var(variant);
+            let has_payload = ctx.enum_has_payload(enum_id);
+            if let Some(p_expr) = payload {
+                let p_cpp = emit_expr(ctx, fn_id, tier, p_expr, env)?;
+                let tmp = ctx.fresh_tmp("enum");
+                Ok(format!(
+                    "([&]() {{ {e_cpp} {tmp}{{}}; {tmp}.tag = {e_cpp}::Tag::{v_cpp}; {tmp}.payload.{v_cpp} = {p_cpp}; return {tmp}; }}())"
+                ))
+            } else if has_payload {
+                Ok(format!("{e_cpp}{{.tag = {e_cpp}::Tag::{v_cpp}, .payload = {{}}}}"))
+            } else {
+                Ok(format!("{e_cpp}{{.tag = {e_cpp}::Tag::{v_cpp}}}"))
+            }
+        }
+        Expr::Match { scrutinee, arms } => {
+            let scrut_ty = ctx.infer_type(scrutinee, env);
+            let scrut_cpp = emit_expr(ctx, fn_id, tier, scrutinee, env)?;
+            let scrut_var = ctx.fresh_tmp("match");
+            let scrut_decl_ty = match &scrut_ty {
+                Some(t) if *t != Type::Unit => cpp_type(t),
+                _ => "auto".to_owned(),
+            };
+            let mut body_src = String::new();
+            let _ = write!(
+                body_src,
+                "[[maybe_unused]] const {scrut_decl_ty} {scrut_var} = {scrut_cpp}; "
+            );
+            let mut opened_brace = false;
+            let mut has_irrefutable = false;
+            for arm in arms {
+                let mut conds = Vec::new();
+                let mut bindings = Vec::new();
+                let mut arm_env = env.to_vec();
+                compile_pattern(
+                    ctx,
+                    &arm.pat,
+                    &scrut_var,
+                    scrut_ty.as_ref(),
+                    &mut conds,
+                    &mut bindings,
+                    &mut arm_env,
+                )?;
+                if conds.is_empty() {
+                    has_irrefutable = true;
+                    if opened_brace {
+                        body_src.push_str("} else { ");
+                    }
+                } else {
+                    let cond_expr = conds.join(" && ");
+                    if opened_brace {
+                        let _ = write!(body_src, "}} else if ({cond_expr}) {{ ");
+                    } else {
+                        let _ = write!(body_src, "if ({cond_expr}) {{ ");
+                    }
+                    opened_brace = true;
+                }
+                for (b_name, b_ty_cpp, b_expr) in bindings {
+                    let _ = write!(
+                        body_src,
+                        "[[maybe_unused]] const {b_ty_cpp} {b_name} = {b_expr}; "
+                    );
+                }
+                let arm_cpp = emit_expr(ctx, fn_id, tier, &arm.body, &arm_env)?;
+                let _ = write!(body_src, "return {arm_cpp}; ");
+                if has_irrefutable {
+                    break;
+                }
+            }
+            if opened_brace {
+                if !has_irrefutable {
+                    let trap = match tier {
+                        CodegenTier::Tier1SmtProved => "__builtin_unreachable();",
+                        CodegenTier::Tier2FuzzSanitized => "__builtin_trap();",
+                    };
+                    let _ = write!(body_src, "}} else {{ {trap} }}");
+                } else {
+                    body_src.push('}');
+                }
+            } else if !has_irrefutable {
+                let trap = match tier {
+                    CodegenTier::Tier1SmtProved => "__builtin_unreachable();",
+                    CodegenTier::Tier2FuzzSanitized => "__builtin_trap();",
+                };
+                body_src.push_str(trap);
+            }
+            Ok(format!("([&]() {{ {body_src} }}())"))
+        }
+        Expr::IndexGet { base, index, .. } => {
+            let base_cpp = emit_expr(ctx, fn_id, tier, base, env)?;
+            let idx_cpp = emit_expr(ctx, fn_id, tier, index, env)?;
+            let check = matches!(tier, CodegenTier::Tier2FuzzSanitized);
+            Ok(format!(
+                "aion_rt::index_get<{check}>({base_cpp}, static_cast<std::size_t>({idx_cpp}))"
+            ))
+        }
+        Expr::SetMut {
+            target,
+            field,
+            index,
+            val,
+            body,
+        } => {
+            let target_cpp = mangle_var(target);
+            let lhs = match field {
+                Some(f) => format!("{target_cpp}.{}", mangle_var(f)),
+                None => target_cpp,
+            };
+            let val_cpp = emit_expr(ctx, fn_id, tier, val, env)?;
+            let assign_stmt = if let Some(idx_expr) = index {
+                let idx_cpp = emit_expr(ctx, fn_id, tier, idx_expr, env)?;
+                let check = matches!(tier, CodegenTier::Tier2FuzzSanitized);
+                format!(
+                    "aion_rt::index_set<{check}>({lhs}, static_cast<std::size_t>({idx_cpp}), {val_cpp});"
+                )
+            } else {
+                format!("{lhs} = {val_cpp};")
+            };
+            if matches!(body.as_ref(), Expr::Unit) {
+                Ok(format!("([&]() {{ {assign_stmt} }}())"))
+            } else {
+                let body_cpp = emit_expr(ctx, fn_id, tier, body, env)?;
+                Ok(format!("([&]() {{ {assign_stmt} return {body_cpp}; }}())"))
+            }
+        }
+        Expr::ScalarAlu {
+            op,
+            ty,
+            args,
+            overflow,
+            ..
+        } => emit_scalar_alu(ctx, fn_id, tier, op, ty, args, overflow.as_deref(), env),
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            let cond_cpp = emit_expr(ctx, fn_id, tier, cond, env)?;
+            let then_cpp = emit_expr(ctx, fn_id, tier, then_branch, env)?;
+            let else_cpp = match else_branch {
+                Some(eb) => emit_expr(ctx, fn_id, tier, eb, env)?,
+                None => {
+                    return Err(codegen_diag(
+                        "E_CODEGEN_IF_EXPR_MISSING_ELSE",
+                        fn_id,
+                        "add else branch to if expression",
+                    ));
+                }
+            };
+            Ok(format!("(({cond_cpp}) ? ({then_cpp}) : ({else_cpp}))"))
+        }
+        Expr::Let {
+            name,
+            is_mut,
+            ty,
+            val,
+            body,
+        } => {
+            let val_cpp = emit_expr(ctx, fn_id, tier, val, env)?;
+            let mut child_env = env.to_vec();
+            if *ty == Type::Unit {
+                let body_cpp = emit_expr(ctx, fn_id, tier, body, &child_env)?;
+                Ok(format!(
+                    "([&]() {{ static_cast<void>({val_cpp}); return {body_cpp}; }}())"
+                ))
+            } else {
+                let mut_kw = if *is_mut { "" } else { "const " };
+                let var_name = mangle_var(name);
+                let ty_cpp = cpp_type(ty);
+                child_env.push((name.clone(), ty.clone()));
+                let body_cpp = emit_expr(ctx, fn_id, tier, body, &child_env)?;
+                Ok(format!(
+                    "([&]() {{ [[maybe_unused]] {mut_kw}{ty_cpp} {var_name} = {val_cpp}; return {body_cpp}; }}())"
+                ))
+            }
+        }
+        Expr::Seq { stmts, tail } => {
+            let mut body_src = String::new();
+            let mut seq_env = env.to_vec();
+            for s in stmts {
+                emit_stmt(
+                    ctx,
+                    &mut body_src,
+                    fn_id,
+                    tier,
+                    s,
+                    false,
+                    false,
+                    0,
+                    0,
+                    &mut seq_env,
+                )?;
+            }
+            let tail_cpp = match tail {
+                Some(t) => emit_expr(ctx, fn_id, tier, t, &seq_env)?,
+                None => {
+                    return Err(codegen_diag(
+                        "E_CODEGEN_SEQ_EXPR_MISSING_TAIL",
+                        fn_id,
+                        "add tail expression to sequence",
+                    ));
+                }
+            };
+            let compact = body_src.lines().collect::<Vec<_>>().join(" ");
+            Ok(format!("([&]() {{ {compact} return {tail_cpp}; }}())"))
+        }
+        Expr::Assert(cond) => {
+            let cond_cpp = emit_expr(ctx, fn_id, tier, cond, env)?;
+            match tier {
+                CodegenTier::Tier1SmtProved => {
+                    Ok(format!("([&]() {{ [[assume({cond_cpp})]]; }}())"))
+                }
+                CodegenTier::Tier2FuzzSanitized => {
+                    Ok(format!("([&]() {{ if (!({cond_cpp})) __builtin_trap(); }}())"))
+                }
+            }
+        }
+        Expr::Unreachable => match tier {
+            CodegenTier::Tier1SmtProved => Ok("([&]() { __builtin_unreachable(); }())".to_owned()),
+            CodegenTier::Tier2FuzzSanitized => Ok("([&]() { __builtin_trap(); }())".to_owned()),
+        },
+        Expr::Return(_) | Expr::Break | Expr::Continue | Expr::ForRange { .. } | Expr::While { .. } => {
+            Err(codegen_diag(
+                "E_CODEGEN_CTRL_IN_EXPR",
+                fn_id,
+                "hoist control flow expression to statement position",
+            ))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_scalar_alu(
+    ctx: &mut CppCtx<'_>,
+    fn_id: &str,
+    tier: CodegenTier,
+    op: &str,
+    ty: &Type,
+    args: &[Expr],
+    overflow: Option<&str>,
+    env: &[(String, Type)],
+) -> Result<String, AionDiagnostic> {
+    let mut rendered = Vec::with_capacity(args.len());
+    let mut arg_tys = Vec::with_capacity(args.len());
+    for a in args {
+        arg_tys.push(ctx.infer_type(a, env));
+        rendered.push(emit_expr(ctx, fn_id, tier, a, env)?);
+    }
+
+    let check_arity = |n: usize| -> Result<(), AionDiagnostic> {
+        if args.len() != n {
+            Err(codegen_diag(
+                "E_CODEGEN_ALU_ARITY",
+                fn_id,
+                &format!("supply {n} arguments to alu::{op}"),
+            ))
+        } else {
+            Ok(())
+        }
+    };
+
+    let t = cpp_type(ty);
+    let wraps = overflow == Some("wrap");
+    match op {
+        "add" | "sub" | "mul" => {
+            check_arity(2)?;
+            let sym = match op {
+                "add" => "+",
+                "sub" => "-",
+                _ => "*",
+            };
+            if is_int_type(ty) {
+                if wraps {
+                    let u = unsigned_arith_type(ty);
+                    let a0 = cast_if_needed(&rendered[0], arg_tys[0].as_ref().map(cpp_type).as_deref(), u);
+                    let a1 = cast_if_needed(&rendered[1], arg_tys[1].as_ref().map(cpp_type).as_deref(), u);
+                    Ok(cast_if_needed(&format!("(({a0}) {sym} ({a1}))"), Some(u), &t))
+                } else {
+                    let a0 = cast_if_needed(&rendered[0], arg_tys[0].as_ref().map(cpp_type).as_deref(), &t);
+                    let a1 = cast_if_needed(&rendered[1], arg_tys[1].as_ref().map(cpp_type).as_deref(), &t);
+                    Ok(format!("aion_rt::trap_{op}<{t}>({a0}, {a1})"))
+                }
+            } else {
+                let a0 = cast_if_needed(&rendered[0], arg_tys[0].as_ref().map(cpp_type).as_deref(), &t);
+                let a1 = cast_if_needed(&rendered[1], arg_tys[1].as_ref().map(cpp_type).as_deref(), &t);
+                Ok(format!("(({a0}) {sym} ({a1}))"))
+            }
+        }
+        "div_s" => {
+            check_arity(2)?;
+            if is_int_type(ty) {
+                let s = signed_equiv_type(ty);
+                let a0 = cast_if_needed(&rendered[0], arg_tys[0].as_ref().map(cpp_type).as_deref(), s);
+                let a1 = cast_if_needed(&rendered[1], arg_tys[1].as_ref().map(cpp_type).as_deref(), s);
+                Ok(cast_if_needed(
+                    &format!("aion_rt::trap_div_s<{s}>({a0}, {a1})"),
+                    Some(s),
+                    &t,
+                ))
+            } else {
+                Ok(format!("(({}) / ({}))", rendered[0], rendered[1]))
+            }
+        }
+        "div_u" => {
+            check_arity(2)?;
+            let u = unsigned_equiv_type(ty);
+            let a0 = cast_if_needed(&rendered[0], arg_tys[0].as_ref().map(cpp_type).as_deref(), u);
+            let a1 = cast_if_needed(&rendered[1], arg_tys[1].as_ref().map(cpp_type).as_deref(), u);
+            Ok(cast_if_needed(
+                &format!("aion_rt::trap_div_u<{u}>({a0}, {a1})"),
+                Some(u),
+                &t,
+            ))
+        }
+        "rem_s" => {
+            check_arity(2)?;
+            if is_int_type(ty) {
+                let s = signed_equiv_type(ty);
+                let a0 = cast_if_needed(&rendered[0], arg_tys[0].as_ref().map(cpp_type).as_deref(), s);
+                let a1 = cast_if_needed(&rendered[1], arg_tys[1].as_ref().map(cpp_type).as_deref(), s);
+                Ok(cast_if_needed(
+                    &format!("aion_rt::trap_rem_s<{s}>({a0}, {a1})"),
+                    Some(s),
+                    &t,
+                ))
+            } else {
+                let a0 = cast_if_needed(&rendered[0], arg_tys[0].as_ref().map(cpp_type).as_deref(), &t);
+                let a1 = cast_if_needed(&rendered[1], arg_tys[1].as_ref().map(cpp_type).as_deref(), &t);
+                Ok(format!("std::fmod({a0}, {a1})"))
+            }
+        }
+        "rem_u" => {
+            check_arity(2)?;
+            let u = unsigned_equiv_type(ty);
+            let a0 = cast_if_needed(&rendered[0], arg_tys[0].as_ref().map(cpp_type).as_deref(), u);
+            let a1 = cast_if_needed(&rendered[1], arg_tys[1].as_ref().map(cpp_type).as_deref(), u);
+            Ok(cast_if_needed(
+                &format!("aion_rt::trap_rem_u<{u}>({a0}, {a1})"),
+                Some(u),
+                &t,
+            ))
+        }
+        "fma" => {
+            check_arity(3)?;
+            if matches!(ty, Type::F16 | Type::Bf16) {
+                Ok(format!(
+                    "static_cast<{t}>(std::fma(static_cast<float>({}), static_cast<float>({}), static_cast<float>({})))",
+                    rendered[0], rendered[1], rendered[2]
+                ))
+            } else {
+                let a0 = cast_if_needed(&rendered[0], arg_tys[0].as_ref().map(cpp_type).as_deref(), &t);
+                let a1 = cast_if_needed(&rendered[1], arg_tys[1].as_ref().map(cpp_type).as_deref(), &t);
+                let a2 = cast_if_needed(&rendered[2], arg_tys[2].as_ref().map(cpp_type).as_deref(), &t);
+                Ok(cast_if_needed(&format!("std::fma({a0}, {a1}, {a2})"), Some(&t), &t))
+            }
+        }
+        "and" | "or" | "xor" => {
+            check_arity(2)?;
+            let sym = match op {
+                "and" => "&",
+                "or" => "|",
+                _ => "^",
+            };
+            if *ty == Type::Bool {
+                let bsym = match op {
+                    "and" => "&&",
+                    "or" => "||",
+                    _ => "!=",
+                };
+                Ok(format!("(({}) {bsym} ({}))", rendered[0], rendered[1]))
+            } else {
+                let inner = format!("({}) {sym} ({})", rendered[0], rendered[1]);
+                if int_bit_width(ty) >= 32
+                    && arg_tys[0].as_ref() == Some(ty)
+                    && arg_tys[1].as_ref() == Some(ty)
+                {
+                    Ok(format!("({inner})"))
+                } else {
+                    Ok(format!("static_cast<{t}>({inner})"))
+                }
+            }
+        }
+        "not" => {
+            check_arity(1)?;
+            if *ty == Type::Bool {
+                Ok(format!("(!({}))", rendered[0]))
+            } else {
+                Ok(format!("static_cast<{t}>(~({}))", rendered[0]))
+            }
+        }
+        "shl" => {
+            check_arity(2)?;
+            let bits = int_bit_width(ty);
+            if wraps {
+                let u = unsigned_equiv_type(ty);
+                let a0 = cast_if_needed(&rendered[0], arg_tys[0].as_ref().map(cpp_type).as_deref(), u);
+                Ok(cast_if_needed(
+                    &format!(
+                        "{a0} << (static_cast<std::uint32_t>({}) & {}u)",
+                        rendered[1],
+                        bits - 1
+                    ),
+                    None,
+                    &t,
+                ))
+            } else {
+                let a0 = cast_if_needed(&rendered[0], arg_tys[0].as_ref().map(cpp_type).as_deref(), &t);
+                Ok(format!(
+                    "aion_rt::trap_shl<{t}>({a0}, static_cast<std::uint32_t>({}))",
+                    rendered[1]
+                ))
+            }
+        }
+        "shr_u" => {
+            check_arity(2)?;
+            let bits = int_bit_width(ty);
+            if wraps {
+                let u = unsigned_equiv_type(ty);
+                let a0 = cast_if_needed(&rendered[0], arg_tys[0].as_ref().map(cpp_type).as_deref(), u);
+                Ok(cast_if_needed(
+                    &format!(
+                        "{a0} >> (static_cast<std::uint32_t>({}) & {}u)",
+                        rendered[1],
+                        bits - 1
+                    ),
+                    None,
+                    &t,
+                ))
+            } else {
+                let a0 = cast_if_needed(&rendered[0], arg_tys[0].as_ref().map(cpp_type).as_deref(), &t);
+                Ok(format!(
+                    "aion_rt::trap_shr_u<{t}>({a0}, static_cast<std::uint32_t>({}))",
+                    rendered[1]
+                ))
+            }
+        }
+        "shr_s" => {
+            check_arity(2)?;
+            let bits = int_bit_width(ty);
+            if wraps {
+                let s = signed_equiv_type(ty);
+                let a0 = cast_if_needed(&rendered[0], arg_tys[0].as_ref().map(cpp_type).as_deref(), s);
+                Ok(cast_if_needed(
+                    &format!(
+                        "{a0} >> (static_cast<std::uint32_t>({}) & {}u)",
+                        rendered[1],
+                        bits - 1
+                    ),
+                    None,
+                    &t,
+                ))
+            } else {
+                let a0 = cast_if_needed(&rendered[0], arg_tys[0].as_ref().map(cpp_type).as_deref(), &t);
+                Ok(format!(
+                    "aion_rt::trap_shr_s<{t}>({a0}, static_cast<std::uint32_t>({}))",
+                    rendered[1]
+                ))
+            }
+        }
+        "neg" => {
+            check_arity(1)?;
+            if is_int_type(ty) {
+                if wraps {
+                    let u = unsigned_arith_type(ty);
+                    Ok(cast_if_needed(
+                        &format!("static_cast<{u}>(0) - static_cast<{u}>({})", rendered[0]),
+                        None,
+                        &t,
+                    ))
+                } else {
+                    let a0 = cast_if_needed(&rendered[0], arg_tys[0].as_ref().map(cpp_type).as_deref(), &t);
+                    Ok(format!("aion_rt::trap_sub<{t}>(static_cast<{t}>(0), {a0})"))
+                }
+            } else {
+                Ok(format!("(-({}))", rendered[0]))
+            }
+        }
+        "abs" => {
+            check_arity(1)?;
+            if is_float_type(ty) {
+                let a0 = cast_if_needed(&rendered[0], arg_tys[0].as_ref().map(cpp_type).as_deref(), &t);
+                Ok(format!("std::fabs({a0})"))
+            } else if is_signed_int_type(ty) {
+                if wraps {
+                    let u = unsigned_equiv_type(ty);
+                    let a0 = cast_if_needed(&rendered[0], arg_tys[0].as_ref().map(cpp_type).as_deref(), &t);
+                    Ok(format!(
+                        "static_cast<{t}>(({a0}) < static_cast<{t}>(0) ? (static_cast<{u}>(0) - static_cast<{u}>({a0})) : static_cast<{u}>({a0}))"
+                    ))
+                } else {
+                    let a0 = cast_if_needed(&rendered[0], arg_tys[0].as_ref().map(cpp_type).as_deref(), &t);
+                    Ok(format!("aion_rt::trap_abs<{t}>({a0})"))
+                }
+            } else {
+                Ok(rendered[0].clone())
+            }
+        }
+        "sqrt" => {
+            check_arity(1)?;
+            if matches!(ty, Type::F16 | Type::Bf16) {
+                Ok(format!("static_cast<{t}>(std::sqrt(static_cast<float>({})))", rendered[0]))
+            } else {
+                let a0 = cast_if_needed(&rendered[0], arg_tys[0].as_ref().map(cpp_type).as_deref(), &t);
+                Ok(format!("std::sqrt({a0})"))
+            }
+        }
+        "min" | "max" => {
+            check_arity(2)?;
+            if is_float_type(ty) {
+                let ffn = if op == "min" { "std::fmin" } else { "std::fmax" };
+                if matches!(ty, Type::F16 | Type::Bf16) {
+                    Ok(format!(
+                        "static_cast<{t}>({ffn}(static_cast<float>({}), static_cast<float>({})))",
+                        rendered[0], rendered[1]
+                    ))
+                } else {
+                    let a0 = cast_if_needed(&rendered[0], arg_tys[0].as_ref().map(cpp_type).as_deref(), &t);
+                    let a1 = cast_if_needed(&rendered[1], arg_tys[1].as_ref().map(cpp_type).as_deref(), &t);
+                    Ok(format!("{ffn}({a0}, {a1})"))
+                }
+            } else {
+                let sfn = if op == "min" { "std::min" } else { "std::max" };
+                let a0 = cast_if_needed(&rendered[0], arg_tys[0].as_ref().map(cpp_type).as_deref(), &t);
+                let a1 = cast_if_needed(&rendered[1], arg_tys[1].as_ref().map(cpp_type).as_deref(), &t);
+                Ok(format!("{sfn}<{t}>({a0}, {a1})"))
+            }
+        }
+        "select" => {
+            check_arity(3)?;
+            let a1 = cast_if_needed(&rendered[1], arg_tys[1].as_ref().map(cpp_type).as_deref(), &t);
+            let a2 = cast_if_needed(&rendered[2], arg_tys[2].as_ref().map(cpp_type).as_deref(), &t);
+            Ok(format!("(({}) ? ({a1}) : ({a2}))", rendered[0]))
+        }
+        "cast" => {
+            check_arity(1)?;
+            Ok(cast_if_needed(&rendered[0], arg_tys[0].as_ref().map(cpp_type).as_deref(), &t))
+        }
+        "flt" | "fle" | "fgt" | "fge" | "eq" | "ne" => {
+            check_arity(2)?;
+            let sym = match op {
+                "flt" => "<",
+                "fle" => "<=",
+                "fgt" => ">",
+                "fge" => ">=",
+                "eq" => "==",
+                _ => "!=",
+            };
+            Ok(format!("(({}) {sym} ({}))", rendered[0], rendered[1]))
+        }
+        "lt_s" | "le_s" | "gt_s" | "ge_s" => {
+            check_arity(2)?;
+            let sym = match op {
+                "lt_s" => "<",
+                "le_s" => "<=",
+                "gt_s" => ">",
+                _ => ">=",
+            };
+            if let (Some(t0), Some(t1)) = (&arg_tys[0], &arg_tys[1]) {
+                if t0 == t1 && is_signed_int_type(t0) {
+                    return Ok(format!("(({}) {sym} ({}))", rendered[0], rendered[1]));
+                }
+            }
+            let cmp_ty = pick_cmp_int_type(ty, arg_tys[0].as_ref(), arg_tys[1].as_ref());
+            let s = signed_equiv_type(&cmp_ty);
+            let a0 = cast_if_needed(&rendered[0], arg_tys[0].as_ref().map(cpp_type).as_deref(), s);
+            let a1 = cast_if_needed(&rendered[1], arg_tys[1].as_ref().map(cpp_type).as_deref(), s);
+            Ok(format!("(({a0}) {sym} ({a1}))"))
+        }
+        "lt_u" | "le_u" | "gt_u" | "ge_u" => {
+            check_arity(2)?;
+            let sym = match op {
+                "lt_u" => "<",
+                "le_u" => "<=",
+                "gt_u" => ">",
+                _ => ">=",
+            };
+            if let (Some(t0), Some(t1)) = (&arg_tys[0], &arg_tys[1]) {
+                if t0 == t1 && is_unsigned_int_type(t0) {
+                    return Ok(format!("(({}) {sym} ({}))", rendered[0], rendered[1]));
+                }
+            }
+            let cmp_ty = pick_cmp_int_type(ty, arg_tys[0].as_ref(), arg_tys[1].as_ref());
+            let u = unsigned_equiv_type(&cmp_ty);
+            let a0 = cast_if_needed(&rendered[0], arg_tys[0].as_ref().map(cpp_type).as_deref(), u);
+            let a1 = cast_if_needed(&rendered[1], arg_tys[1].as_ref().map(cpp_type).as_deref(), u);
+            Ok(format!("(({a0}) {sym} ({a1}))"))
+        }
+        _ => Err(codegen_diag(
+            "E_CODEGEN_UNSUPPORTED_OP",
+            fn_id,
+            &format!("replace unsupported alu op '{op}'"),
+        )),
+    }
+}
+
+fn is_cmp_op(op: &str) -> bool {
+    matches!(
+        op,
+        "eq" | "ne"
+            | "lt_s"
+            | "lt_u"
+            | "le_s"
+            | "le_u"
+            | "gt_s"
+            | "gt_u"
+            | "ge_s"
+            | "ge_u"
+            | "flt"
+            | "fle"
+            | "fgt"
+            | "fge"
+    )
+}
+
+fn pick_cmp_int_type(declared: &Type, a0: Option<&Type>, a1: Option<&Type>) -> Type {
+    if is_int_type(declared) {
+        return declared.clone();
+    }
+    match (a0.filter(|t| is_int_type(t)), a1.filter(|t| is_int_type(t))) {
+        (Some(t0), Some(t1)) => {
+            if int_bit_width(t0) >= int_bit_width(t1) {
+                t0.clone()
+            } else {
+                t1.clone()
+            }
+        }
+        (Some(t0), None) => t0.clone(),
+        (None, Some(t1)) => t1.clone(),
+        (None, None) => Type::U64,
+    }
+}
+
+fn cast_if_needed(expr_cpp: &str, from_cpp: Option<&str>, to_cpp: &str) -> String {
+    if from_cpp == Some(to_cpp) || is_wrapped_in_static_cast(expr_cpp, to_cpp) {
+        expr_cpp.to_owned()
+    } else {
+        format!("static_cast<{to_cpp}>({expr_cpp})")
+    }
+}
+
+fn is_wrapped_in_static_cast(expr_cpp: &str, to_cpp: &str) -> bool {
+    let prefix = format!("static_cast<{to_cpp}>(");
+    if !expr_cpp.starts_with(&prefix) || !expr_cpp.ends_with(')') {
+        return false;
+    }
+    let inner = &expr_cpp[prefix.len()..expr_cpp.len() - 1];
+    let mut depth: i32 = 0;
+    for ch in inner.chars() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
+fn scalar_lit_type(lit: &ScalarLit) -> Type {
+    match lit {
+        ScalarLit::U8(_) => Type::U8,
+        ScalarLit::U16(_) => Type::U16,
+        ScalarLit::U32(_) => Type::U32,
+        ScalarLit::U64(_) => Type::U64,
+        ScalarLit::I8(_) => Type::I8,
+        ScalarLit::I16(_) => Type::I16,
+        ScalarLit::I32(_) => Type::I32,
+        ScalarLit::I64(_) => Type::I64,
+        ScalarLit::F32Bits(_) => Type::F32,
+        ScalarLit::F64Bits(_) => Type::F64,
+        ScalarLit::Bool(_) => Type::Bool,
+    }
+}
+
+fn unsigned_arith_type(ty: &Type) -> &'static str {
+    match ty {
+        Type::U64 | Type::I64 => "std::uint64_t",
+        _ => "std::uint32_t",
+    }
+}
+
+fn unsigned_equiv_type(ty: &Type) -> &'static str {
+    match ty {
+        Type::U8 | Type::I8 => "std::uint8_t",
+        Type::U16 | Type::I16 => "std::uint16_t",
+        Type::U32 | Type::I32 => "std::uint32_t",
+        Type::U64 | Type::I64 => "std::uint64_t",
+        _ => "std::uint64_t",
+    }
+}
+
+fn signed_equiv_type(ty: &Type) -> &'static str {
+    match ty {
+        Type::U8 | Type::I8 => "std::int8_t",
+        Type::U16 | Type::I16 => "std::int16_t",
+        Type::U32 | Type::I32 => "std::int32_t",
+        Type::U64 | Type::I64 => "std::int64_t",
+        _ => "std::int64_t",
+    }
+}
+
+fn emit_scalar_lit(lit: &ScalarLit) -> String {
+    match *lit {
+        ScalarLit::U8(v) => format!("static_cast<std::uint8_t>({v}u)"),
+        ScalarLit::U16(v) => format!("static_cast<std::uint16_t>({v}u)"),
+        ScalarLit::U32(v) => format!("UINT32_C({v})"),
+        ScalarLit::U64(v) => format!("UINT64_C({v})"),
+        ScalarLit::I8(v) => format!("static_cast<std::int8_t>({v})"),
+        ScalarLit::I16(v) => format!("static_cast<std::int16_t>({v})"),
+        ScalarLit::I32(i32::MIN) => "(-INT32_C(2147483647) - 1)".to_owned(),
+        ScalarLit::I32(v) if v < 0 => format!("-INT32_C({})", v.unsigned_abs()),
+        ScalarLit::I32(v) => format!("INT32_C({v})"),
+        ScalarLit::I64(i64::MIN) => "(-INT64_C(9223372036854775807) - 1)".to_owned(),
+        ScalarLit::I64(v) if v < 0 => format!("-INT64_C({})", v.unsigned_abs()),
+        ScalarLit::I64(v) => format!("INT64_C({v})"),
+        ScalarLit::F32Bits(bits) => format!("std::bit_cast<float>(UINT32_C({bits}))"),
+        ScalarLit::F64Bits(bits) => format!("std::bit_cast<double>(UINT64_C({bits}))"),
+        ScalarLit::Bool(true) => "true".to_owned(),
+        ScalarLit::Bool(false) => "false".to_owned(),
+    }
+}
+
+fn cpp_type(ty: &Type) -> String {
+    match ty {
+        Type::U8 => "std::uint8_t".to_owned(),
+        Type::U16 => "std::uint16_t".to_owned(),
+        Type::U32 => "std::uint32_t".to_owned(),
+        Type::U64 => "std::uint64_t".to_owned(),
+        Type::I8 => "std::int8_t".to_owned(),
+        Type::I16 => "std::int16_t".to_owned(),
+        Type::I32 => "std::int32_t".to_owned(),
+        Type::I64 => "std::int64_t".to_owned(),
+        Type::F16 => "_Float16".to_owned(),
+        Type::Bf16 => "__bf16".to_owned(),
+        Type::F32 => "float".to_owned(),
+        Type::F64 => "double".to_owned(),
+        Type::Bool => "bool".to_owned(),
+        Type::Unit => "void".to_owned(),
+        Type::Named(name) => mangle_type_name(name),
+        Type::Array { elem, len } => format!("std::array<{}, {len}>", cpp_type(elem)),
+        Type::Slice { elem } => {
+            if elem.as_ref() == &Type::U8 {
+                "AionSliceU8".to_owned()
+            } else {
+                format!("aion_rt::AionSlice<{}>", cpp_type(elem))
+            }
+        }
+        Type::SliceMut { elem } => {
+            if elem.as_ref() == &Type::U8 {
+                "AionSliceMutU8".to_owned()
+            } else {
+                format!("aion_rt::AionSliceMut<{}>", cpp_type(elem))
+            }
+        }
+    }
+}
+
+fn mangle_var(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 4);
+    for ch in name.chars() {
+        match ch {
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '_' => out.push(ch),
+            _ => out.push('_'),
+        }
+    }
+    if out.is_empty() || out.as_bytes()[0].is_ascii_digit() {
+        out.insert(0, '_');
+    }
+    if is_cpp_keyword(&out) {
+        out.push_str("_aion");
+    }
+    out
+}
+
+fn is_cpp_keyword(ident: &str) -> bool {
+    matches!(
+        ident,
+        "alignas"
+            | "alignof"
+            | "and"
+            | "asm"
+            | "auto"
+            | "bitand"
+            | "bitor"
+            | "bool"
+            | "break"
+            | "case"
+            | "catch"
+            | "char"
+            | "class"
+            | "compl"
+            | "concept"
+            | "const"
+            | "consteval"
+            | "constexpr"
+            | "constinit"
+            | "continue"
+            | "decltype"
+            | "default"
+            | "delete"
+            | "do"
+            | "double"
+            | "else"
+            | "enum"
+            | "explicit"
+            | "export"
+            | "extern"
+            | "false"
+            | "float"
+            | "for"
+            | "friend"
+            | "goto"
+            | "if"
+            | "inline"
+            | "int"
+            | "long"
+            | "mutable"
+            | "namespace"
+            | "new"
+            | "noexcept"
+            | "not"
+            | "nullptr"
+            | "operator"
+            | "or"
+            | "private"
+            | "protected"
+            | "public"
+            | "register"
+            | "requires"
+            | "return"
+            | "short"
+            | "signed"
+            | "sizeof"
+            | "static"
+            | "struct"
+            | "switch"
+            | "template"
+            | "this"
+            | "throw"
+            | "true"
+            | "try"
+            | "typedef"
+            | "typeid"
+            | "typename"
+            | "union"
+            | "unsigned"
+            | "using"
+            | "virtual"
+            | "void"
+            | "volatile"
+            | "while"
+            | "xor"
+    )
+}
+
+fn escape_line_directive_path(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    for ch in src.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' | '\r' => out.push(' '),
+            _ => out.push(ch),
+        }
+    }
+    out
+}

@@ -14,6 +14,11 @@ pub fn runtime_h_source() -> &'static str {
     include_str!("../c/aion_std_io.h")
 }
 
+/// Embedded C++23 header for `aion_rt` slice, bounds, trap, and FFI guard helpers.
+pub fn runtime_helpers_hpp_source() -> &'static str {
+    include_str!("../c/aion_rt_helpers.hpp")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -23,11 +28,18 @@ mod tests {
         assert_eq!(AION_ABI_V1_VERSION, 0x0001_0000);
         let h = runtime_h_source();
         let c = runtime_c_source();
+        let hpp = runtime_helpers_hpp_source();
         assert!(h.contains("AionSliceU8"));
         assert!(h.contains("AionSliceMutU8"));
         assert!(h.contains("aion_write_stdout"));
         assert!(c.contains("aion_write_stdout"));
         assert!(c.contains("fwrite"));
         assert!(c.contains("fflush"));
+        assert!(hpp.contains("namespace aion_rt"));
+        assert!(hpp.contains("index_get"));
+        assert!(hpp.contains("index_set"));
+        assert!(hpp.contains("trap_add"));
+        assert!(hpp.contains("mxcsr_guard"));
+        assert!(hpp.contains("vzeroupper_guard"));
     }
 }
