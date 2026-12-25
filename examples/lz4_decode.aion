@@ -52,7 +52,7 @@ fn lz4.decompress_block(src:Slice<u8>,dst:SliceMut<u8>,src_len:u32,dst_cap:u32)-
       return i32(-1);
     }
     let lit_chunks:u32=alu::div_u<u32>(lit_len,u32(16));
-    let lit_vec_bytes:u32=alu::mul<u32>(lit_chunks,u32(16))[overflow=trap];
+    let mut lit_cur:u32=alu::mul<u32>(lit_chunks,u32(16))[overflow=trap];
     for li:u32 in u32(0)..lit_chunks{
       let li_off:u32=alu::mul<u32>(li,u32(16))[overflow=trap];
       let lsrc:u32=alu::add<u32>(ip,li_off)[overflow=trap];
@@ -60,7 +60,21 @@ fn lz4.decompress_block(src:Slice<u8>,dst:SliceMut<u8>,src_len:u32,dst_cap:u32)-
       let lvec:Vec<u8,16>=simd::vload<u8,16>(src,lsrc);
       simd::vstore<u8,16>(dst,ldst,lvec);
     }
-    for lk:u32 in lit_vec_bytes..lit_len{
+    if(alu::ge_u<bool>(alu::sub<u32>(lit_len,lit_cur)[overflow=trap],u32(8))){
+      let l8_src:u32=alu::add<u32>(ip,lit_cur)[overflow=trap];
+      let l8_dst:u32=alu::add<u32>(op,lit_cur)[overflow=trap];
+      let l8_vec:Vec<u8,8>=simd::vload<u8,8>(src,l8_src);
+      simd::vstore<u8,8>(dst,l8_dst,l8_vec);
+      set lit_cur=alu::add<u32>(lit_cur,u32(8))[overflow=trap];
+    }
+    if(alu::ge_u<bool>(alu::sub<u32>(lit_len,lit_cur)[overflow=trap],u32(4))){
+      let l4_src:u32=alu::add<u32>(ip,lit_cur)[overflow=trap];
+      let l4_dst:u32=alu::add<u32>(op,lit_cur)[overflow=trap];
+      let l4_vec:Vec<u8,4>=simd::vload<u8,4>(src,l4_src);
+      simd::vstore<u8,4>(dst,l4_dst,l4_vec);
+      set lit_cur=alu::add<u32>(lit_cur,u32(4))[overflow=trap];
+    }
+    for lk:u32 in lit_cur..lit_len{
       let lit_src_idx:u32=alu::add<u32>(ip,lk)[overflow=trap];
       let lit_dst_idx:u32=alu::add<u32>(op,lk)[overflow=trap];
       let lit_b:u8=src[lit_src_idx]:u8;
@@ -113,7 +127,7 @@ fn lz4.decompress_block(src:Slice<u8>,dst:SliceMut<u8>,src_len:u32,dst_cap:u32)-
     let match_pos:u32=alu::sub<u32>(op,offset)[overflow=trap];
     if(alu::ge_u<bool>(offset,u32(16))){
       let m_chunks:u32=alu::div_u<u32>(match_len,u32(16));
-      let m_vec_bytes:u32=alu::mul<u32>(m_chunks,u32(16))[overflow=trap];
+      let mut m_cur:u32=alu::mul<u32>(m_chunks,u32(16))[overflow=trap];
       for mi:u32 in u32(0)..m_chunks{
         let mi_off:u32=alu::mul<u32>(mi,u32(16))[overflow=trap];
         let msrc:u32=alu::add<u32>(match_pos,mi_off)[overflow=trap];
@@ -121,24 +135,60 @@ fn lz4.decompress_block(src:Slice<u8>,dst:SliceMut<u8>,src_len:u32,dst_cap:u32)-
         let mvec:Vec<u8,16>=simd::vload<u8,16>(dst,msrc);
         simd::vstore<u8,16>(dst,mdst,mvec);
       }
-      for mk_t:u32 in m_vec_bytes..match_len{
+      if(alu::ge_u<bool>(alu::sub<u32>(match_len,m_cur)[overflow=trap],u32(8))){
+        let m16_8_src:u32=alu::add<u32>(match_pos,m_cur)[overflow=trap];
+        let m16_8_dst:u32=alu::add<u32>(op,m_cur)[overflow=trap];
+        let m16_8_vec:Vec<u8,8>=simd::vload<u8,8>(dst,m16_8_src);
+        simd::vstore<u8,8>(dst,m16_8_dst,m16_8_vec);
+        set m_cur=alu::add<u32>(m_cur,u32(8))[overflow=trap];
+      }
+      if(alu::ge_u<bool>(alu::sub<u32>(match_len,m_cur)[overflow=trap],u32(4))){
+        let m16_4_src:u32=alu::add<u32>(match_pos,m_cur)[overflow=trap];
+        let m16_4_dst:u32=alu::add<u32>(op,m_cur)[overflow=trap];
+        let m16_4_vec:Vec<u8,4>=simd::vload<u8,4>(dst,m16_4_src);
+        simd::vstore<u8,4>(dst,m16_4_dst,m16_4_vec);
+        set m_cur=alu::add<u32>(m_cur,u32(4))[overflow=trap];
+      }
+      for mk_t:u32 in m_cur..match_len{
         let match_t_src_idx:u32=alu::add<u32>(match_pos,mk_t)[overflow=trap];
         let match_t_dst_idx:u32=alu::add<u32>(op,mk_t)[overflow=trap];
         let match_t_b:u8=dst[match_t_src_idx]:u8;
         set dst[match_t_dst_idx]=match_t_b;
       }
     }else{
-      for mk:u32 in u32(0)..match_len{
-        let match_src_idx:u32=alu::add<u32>(match_pos,mk)[overflow=trap];
-        let match_dst_idx:u32=alu::add<u32>(op,mk)[overflow=trap];
-        let match_b:u8=dst[match_src_idx]:u8;
-        set dst[match_dst_idx]=match_b;
+      if(alu::ge_u<bool>(offset,u32(8))){
+        let m8_chunks:u32=alu::div_u<u32>(match_len,u32(8));
+        let mut m8_cur:u32=alu::mul<u32>(m8_chunks,u32(8))[overflow=trap];
+        for m8i:u32 in u32(0)..m8_chunks{
+          let m8i_off:u32=alu::mul<u32>(m8i,u32(8))[overflow=trap];
+          let m8src:u32=alu::add<u32>(match_pos,m8i_off)[overflow=trap];
+          let m8dst:u32=alu::add<u32>(op,m8i_off)[overflow=trap];
+          let m8vec:Vec<u8,8>=simd::vload<u8,8>(dst,m8src);
+          simd::vstore<u8,8>(dst,m8dst,m8vec);
+        }
+        if(alu::ge_u<bool>(alu::sub<u32>(match_len,m8_cur)[overflow=trap],u32(4))){
+          let m8_4_src:u32=alu::add<u32>(match_pos,m8_cur)[overflow=trap];
+          let m8_4_dst:u32=alu::add<u32>(op,m8_cur)[overflow=trap];
+          let m8_4_vec:Vec<u8,4>=simd::vload<u8,4>(dst,m8_4_src);
+          simd::vstore<u8,4>(dst,m8_4_dst,m8_4_vec);
+          set m8_cur=alu::add<u32>(m8_cur,u32(4))[overflow=trap];
+        }
+        for mk8_t:u32 in m8_cur..match_len{
+          let match8_t_src_idx:u32=alu::add<u32>(match_pos,mk8_t)[overflow=trap];
+          let match8_t_dst_idx:u32=alu::add<u32>(op,mk8_t)[overflow=trap];
+          let match8_t_b:u8=dst[match8_t_src_idx]:u8;
+          set dst[match8_t_dst_idx]=match8_t_b;
+        }
+      }else{
+        for mk:u32 in u32(0)..match_len{
+          let match_src_idx:u32=alu::add<u32>(match_pos,mk)[overflow=trap];
+          let match_dst_idx:u32=alu::add<u32>(op,mk)[overflow=trap];
+          let match_b:u8=dst[match_src_idx]:u8;
+          set dst[match_dst_idx]=match_b;
+        }
       }
     }
     set op=alu::add<u32>(op,match_len)[overflow=trap];
-  }
-  if(alu::eq<bool>(src_len,u32(0))){
-    return i32(0);
   }
   return i32(-1);
 }
