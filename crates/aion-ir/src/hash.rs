@@ -6,7 +6,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::cbor::CborValue;
 use crate::format::type_to_string;
-use crate::{AionDiagnostic, Expr, NodeHashes, Param, Pattern, ScalarLit, TopNode, Type};
+use crate::{
+    AionDiagnostic, EnumDecl, EnumVariant, Expr, ExternCppNode, FnNode, MAX_AST_DEPTH, MatchArm,
+    NodeHashes, Param, Pattern, Provenance, ScalarLit, StructDecl, TopNode, Type,
+};
 
 const TAG_CONTRACT: u8 = 0xA1;
 const TAG_ORACLE: u8 = 0xA2;
@@ -932,7 +935,796 @@ fn encode_expr_b2(expr: &Expr) -> serde_json::Value {
     }
 }
 
-fn encode_pattern_b2(pat: &Pattern) -> serde_json::Value {
+const MAX_B2_DECODE_DEPTH: usize = MAX_AST_DEPTH * 4;
+
+fn b2_diag(error_code: &str, node_id: &str, detail: &str, repair: &str) -> AionDiagnostic {
+    AionDiagnostic {
+        error_code: error_code.to_string(),
+        node_id: node_id.to_string(),
+        violated_clause_idx: -1,
+        minimal_counterexample_inputs: serde_json::json!({ "detail": detail }),
+        suggested_ast_repair_op: repair.to_string(),
+    }
+}
+
+fn b2_obj<'a>(
+    val: &'a serde_json::Value,
+    node_id: &str,
+    ctx: &str,
+) -> Result<&'a serde_json::Map<String, serde_json::Value>, AionDiagnostic> {
+    val.as_object()
+        .ok_or_else(|| b2_diag("B2_EXPECTED_OBJECT", node_id, ctx, "provide_json_object"))
+}
+
+fn b2_req<'a>(
+    obj: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    node_id: &str,
+) -> Result<&'a serde_json::Value, AionDiagnostic> {
+    obj.get(key)
+        .ok_or_else(|| b2_diag("B2_MISSING_FIELD", node_id, key, "add_missing_b2_field"))
+}
+
+fn b2_req_str(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    node_id: &str,
+) -> Result<String, AionDiagnostic> {
+    b2_req(obj, key, node_id)?
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| b2_diag("B2_INVALID_FIELD", node_id, key, "provide_string_field"))
+}
+
+fn b2_opt_str(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    node_id: &str,
+) -> Result<Option<String>, AionDiagnostic> {
+    match obj.get(key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_str()
+            .map(|s| Some(s.to_string()))
+            .ok_or_else(|| b2_diag("B2_INVALID_FIELD", node_id, key, "provide_string_field")),
+    }
+}
+
+fn b2_req_bool(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    node_id: &str,
+) -> Result<bool, AionDiagnostic> {
+    b2_req(obj, key, node_id)?
+        .as_bool()
+        .ok_or_else(|| b2_diag("B2_INVALID_FIELD", node_id, key, "provide_bool_field"))
+}
+
+fn b2_req_u64(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    node_id: &str,
+) -> Result<u64, AionDiagnostic> {
+    b2_req(obj, key, node_id)?
+        .as_u64()
+        .ok_or_else(|| b2_diag("B2_INVALID_FIELD", node_id, key, "provide_u64_field"))
+}
+
+fn b2_req_u32(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    node_id: &str,
+) -> Result<u32, AionDiagnostic> {
+    let v = b2_req_u64(obj, key, node_id)?;
+    u32::try_from(v).map_err(|_| b2_diag("B2_INVALID_FIELD", node_id, key, "value_out_of_u32_range"))
+}
+
+fn b2_opt_u32(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    node_id: &str,
+) -> Result<Option<u32>, AionDiagnostic> {
+    match obj.get(key) {
+        None => Ok(None),
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| b2_diag("B2_INVALID_FIELD", node_id, key, "provide_u32_field"))?;
+            u32::try_from(n)
+                .map(Some)
+                .map_err(|_| b2_diag("B2_INVALID_FIELD", node_id, key, "value_out_of_u32_range"))
+        }
+    }
+}
+
+fn b2_req_i64(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    node_id: &str,
+) -> Result<i64, AionDiagnostic> {
+    b2_req(obj, key, node_id)?
+        .as_i64()
+        .ok_or_else(|| b2_diag("B2_INVALID_FIELD", node_id, key, "provide_i64_field"))
+}
+
+fn b2_req_array<'a>(
+    obj: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    node_id: &str,
+) -> Result<&'a [serde_json::Value], AionDiagnostic> {
+    b2_req(obj, key, node_id)?
+        .as_array()
+        .map(Vec::as_slice)
+        .ok_or_else(|| b2_diag("B2_INVALID_FIELD", node_id, key, "provide_array_field"))
+}
+
+fn b2_req_str_array(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    node_id: &str,
+) -> Result<Vec<String>, AionDiagnostic> {
+    let arr = b2_req_array(obj, key, node_id)?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item
+            .as_str()
+            .ok_or_else(|| b2_diag("B2_INVALID_FIELD", node_id, key, "provide_string_array"))?;
+        out.push(s.to_string());
+    }
+    Ok(out)
+}
+
+fn b2_check_depth(depth: usize, node_id: &str) -> Result<(), AionDiagnostic> {
+    if depth > MAX_B2_DECODE_DEPTH {
+        return Err(b2_diag(
+            "B2_DEPTH_EXCEEDED",
+            node_id,
+            "max_depth",
+            "reduce_ast_nesting_depth",
+        ));
+    }
+    Ok(())
+}
+
+fn is_valid_type_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic() && first != '_' {
+        return false;
+    }
+    if s.ends_with('.') || s.contains("..") {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+}
+
+fn split_top_level_comma<'a>(
+    s: &'a str,
+    node_id: &str,
+    full: &str,
+) -> Result<(&'a str, &'a str), AionDiagnostic> {
+    let mut depth: usize = 0;
+    let mut split_at: Option<usize> = None;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '<' => depth += 1,
+            '>' => {
+                if depth == 0 {
+                    return Err(b2_diag("B2_INVALID_TYPE", node_id, full, "fix_angle_brackets"));
+                }
+                depth -= 1;
+            }
+            ',' if depth == 0 => {
+                if split_at.is_some() {
+                    return Err(b2_diag("B2_INVALID_TYPE", node_id, full, "expected_single_comma"));
+                }
+                split_at = Some(idx);
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return Err(b2_diag("B2_INVALID_TYPE", node_id, full, "fix_angle_brackets"));
+    }
+    let idx = split_at
+        .ok_or_else(|| b2_diag("B2_INVALID_TYPE", node_id, full, "expected_comma_separator"))?;
+    Ok((&s[..idx], &s[idx + 1..]))
+}
+
+fn decode_type_str(s: &str, node_id: &str, depth: usize) -> Result<Type, AionDiagnostic> {
+    b2_check_depth(depth, node_id)?;
+    match s {
+        "u8" => Ok(Type::U8),
+        "u16" => Ok(Type::U16),
+        "u32" => Ok(Type::U32),
+        "u64" => Ok(Type::U64),
+        "i8" => Ok(Type::I8),
+        "i16" => Ok(Type::I16),
+        "i32" => Ok(Type::I32),
+        "i64" => Ok(Type::I64),
+        "f16" => Ok(Type::F16),
+        "bf16" => Ok(Type::Bf16),
+        "f32" => Ok(Type::F32),
+        "f64" => Ok(Type::F64),
+        "bool" => Ok(Type::Bool),
+        "unit" => Ok(Type::Unit),
+        _ => {
+            if let Some(inner) = s.strip_prefix("Array<").and_then(|r| r.strip_suffix('>')) {
+                let (elem_s, len_s) = split_top_level_comma(inner, node_id, s)?;
+                let elem = decode_type_str(elem_s, node_id, depth + 1)?;
+                if len_s.is_empty() || !len_s.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(b2_diag("B2_INVALID_TYPE", node_id, s, "use_canonical_array_len"));
+                }
+                let len = len_s
+                    .parse::<u32>()
+                    .map_err(|_| b2_diag("B2_INVALID_TYPE", node_id, s, "use_valid_u32_len"))?;
+                return Ok(Type::Array {
+                    elem: Box::new(elem),
+                    len,
+                });
+            }
+            if let Some(inner) = s.strip_prefix("Slice<").and_then(|r| r.strip_suffix('>')) {
+                let elem = decode_type_str(inner, node_id, depth + 1)?;
+                return Ok(Type::Slice {
+                    elem: Box::new(elem),
+                });
+            }
+            if let Some(inner) = s.strip_prefix("SliceMut<").and_then(|r| r.strip_suffix('>')) {
+                let elem = decode_type_str(inner, node_id, depth + 1)?;
+                return Ok(Type::SliceMut {
+                    elem: Box::new(elem),
+                });
+            }
+            if let Some(inner) = s.strip_prefix("Vec<").and_then(|r| r.strip_suffix('>')) {
+                let (elem_s, lanes_s) = split_top_level_comma(inner, node_id, s)?;
+                let elem = decode_type_str(elem_s, node_id, depth + 1)?;
+                if lanes_s.is_empty() || !lanes_s.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(b2_diag("B2_INVALID_TYPE", node_id, s, "use_canonical_vec_lanes"));
+                }
+                let lanes = lanes_s
+                    .parse::<u32>()
+                    .map_err(|_| b2_diag("B2_INVALID_TYPE", node_id, s, "use_valid_u32_lanes"))?;
+                return Ok(Type::Vec {
+                    elem: Box::new(elem),
+                    lanes,
+                });
+            }
+            if is_valid_type_ident(s) {
+                Ok(Type::Named(s.to_string()))
+            } else {
+                Err(b2_diag("B2_INVALID_TYPE", node_id, s, "use_valid_type_name"))
+            }
+        }
+    }
+}
+
+fn b2_req_type(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    node_id: &str,
+    depth: usize,
+) -> Result<Type, AionDiagnostic> {
+    let s = b2_req_str(obj, key, node_id)?;
+    decode_type_str(&s, node_id, depth)
+}
+
+fn b2_opt_type(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    node_id: &str,
+    depth: usize,
+) -> Result<Option<Type>, AionDiagnostic> {
+    match obj.get(key) {
+        None => Ok(None),
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| b2_diag("B2_INVALID_TYPE", node_id, key, "provide_type_string"))?;
+            Ok(Some(decode_type_str(s, node_id, depth)?))
+        }
+    }
+}
+
+fn decode_param_b2(val: &serde_json::Value, node_id: &str) -> Result<Param, AionDiagnostic> {
+    let obj = b2_obj(val, node_id, "param")?;
+    Ok(Param {
+        name: b2_req_str(obj, "n", node_id)?,
+        ty: b2_req_type(obj, "t", node_id, 0)?,
+    })
+}
+
+fn decode_params_b2(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    node_id: &str,
+) -> Result<Vec<Param>, AionDiagnostic> {
+    let arr = b2_req_array(obj, key, node_id)?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        out.push(decode_param_b2(item, node_id)?);
+    }
+    Ok(out)
+}
+
+fn decode_provenance_b2(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    node_id: &str,
+) -> Result<Provenance, AionDiagnostic> {
+    let pr = b2_obj(b2_req(obj, "pr", node_id)?, node_id, "pr")?;
+    Ok(Provenance {
+        author: b2_req_str(pr, "a", node_id)?,
+        epoch: b2_req_u32(pr, "e", node_id)?,
+        tool: b2_req_str(pr, "t", node_id)?,
+    })
+}
+
+fn decode_scalar_b2(val: &serde_json::Value, node_id: &str) -> Result<ScalarLit, AionDiagnostic> {
+    let obj = b2_obj(val, node_id, "scalar")?;
+    let tag = b2_req_str(obj, "t", node_id)?;
+    match tag.as_str() {
+        "u8" => {
+            let v = b2_req_u64(obj, "v", node_id)?;
+            u8::try_from(v)
+                .map(ScalarLit::U8)
+                .map_err(|_| b2_diag("B2_INVALID_SCALAR", node_id, "u8", "value_out_of_u8_range"))
+        }
+        "u16" => {
+            let v = b2_req_u64(obj, "v", node_id)?;
+            u16::try_from(v)
+                .map(ScalarLit::U16)
+                .map_err(|_| b2_diag("B2_INVALID_SCALAR", node_id, "u16", "value_out_of_u16_range"))
+        }
+        "u32" => {
+            let v = b2_req_u64(obj, "v", node_id)?;
+            u32::try_from(v)
+                .map(ScalarLit::U32)
+                .map_err(|_| b2_diag("B2_INVALID_SCALAR", node_id, "u32", "value_out_of_u32_range"))
+        }
+        "u64" => Ok(ScalarLit::U64(b2_req_u64(obj, "v", node_id)?)),
+        "i8" => {
+            let v = b2_req_i64(obj, "v", node_id)?;
+            i8::try_from(v)
+                .map(ScalarLit::I8)
+                .map_err(|_| b2_diag("B2_INVALID_SCALAR", node_id, "i8", "value_out_of_i8_range"))
+        }
+        "i16" => {
+            let v = b2_req_i64(obj, "v", node_id)?;
+            i16::try_from(v)
+                .map(ScalarLit::I16)
+                .map_err(|_| b2_diag("B2_INVALID_SCALAR", node_id, "i16", "value_out_of_i16_range"))
+        }
+        "i32" => {
+            let v = b2_req_i64(obj, "v", node_id)?;
+            i32::try_from(v)
+                .map(ScalarLit::I32)
+                .map_err(|_| b2_diag("B2_INVALID_SCALAR", node_id, "i32", "value_out_of_i32_range"))
+        }
+        "i64" => Ok(ScalarLit::I64(b2_req_i64(obj, "v", node_id)?)),
+        "f32" => {
+            let bits = b2_req_u64(obj, "b", node_id)?;
+            u32::try_from(bits)
+                .map(ScalarLit::F32Bits)
+                .map_err(|_| b2_diag("B2_INVALID_SCALAR", node_id, "f32", "bits_out_of_u32_range"))
+        }
+        "f64" => Ok(ScalarLit::F64Bits(b2_req_u64(obj, "b", node_id)?)),
+        "bool" => Ok(ScalarLit::Bool(b2_req_bool(obj, "v", node_id)?)),
+        other => Err(b2_diag(
+            "B2_UNKNOWN_SCALAR_TAG",
+            node_id,
+            other,
+            "use_valid_scalar_tag",
+        )),
+    }
+}
+
+fn decode_pattern_b2(
+    val: &serde_json::Value,
+    node_id: &str,
+    depth: usize,
+) -> Result<Pattern, AionDiagnostic> {
+    b2_check_depth(depth, node_id)?;
+    let obj = b2_obj(val, node_id, "pattern")?;
+    let kind = b2_req_str(obj, "k", node_id)?;
+    match kind.as_str() {
+        "W" => Ok(Pattern::Wild),
+        "B" => Ok(Pattern::Bind(b2_req_str(obj, "n", node_id)?)),
+        "Lt" => Ok(Pattern::Lit(decode_scalar_b2(
+            b2_req(obj, "l", node_id)?,
+            node_id,
+        )?)),
+        "En" => {
+            let payload = match obj.get("p") {
+                None => None,
+                Some(p) => Some(Box::new(decode_pattern_b2(p, node_id, depth + 1)?)),
+            };
+            Ok(Pattern::Enum {
+                enum_id: b2_req_str(obj, "id", node_id)?,
+                variant: b2_req_str(obj, "v", node_id)?,
+                payload,
+            })
+        }
+        other => Err(b2_diag(
+            "B2_UNKNOWN_PATTERN_TAG",
+            node_id,
+            other,
+            "use_valid_pattern_tag",
+        )),
+    }
+}
+
+fn decode_expr_array(
+    arr: &[serde_json::Value],
+    node_id: &str,
+    depth: usize,
+) -> Result<Vec<Expr>, AionDiagnostic> {
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        out.push(decode_expr_b2(item, node_id, depth)?);
+    }
+    Ok(out)
+}
+
+fn b2_opt_expr(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    node_id: &str,
+    depth: usize,
+) -> Result<Option<Box<Expr>>, AionDiagnostic> {
+    match obj.get(key) {
+        None => Ok(None),
+        Some(v) => Ok(Some(Box::new(decode_expr_b2(v, node_id, depth)?))),
+    }
+}
+
+fn decode_expr_b2(
+    val: &serde_json::Value,
+    node_id: &str,
+    depth: usize,
+) -> Result<Expr, AionDiagnostic> {
+    b2_check_depth(depth, node_id)?;
+    let obj = b2_obj(val, node_id, "expr")?;
+    let kind = b2_req_str(obj, "k", node_id)?;
+    let next = depth + 1;
+    match kind.as_str() {
+        "U" => Ok(Expr::Unit),
+        "R" => Ok(Expr::Ref(b2_req_str(obj, "n", node_id)?)),
+        "Lt" => Ok(Expr::Lit(decode_scalar_b2(
+            b2_req(obj, "l", node_id)?,
+            node_id,
+        )?)),
+        "Bl" => {
+            let arr = b2_req_array(obj, "v", node_id)?;
+            let mut bytes = Vec::with_capacity(arr.len());
+            for item in arr {
+                let n = item
+                    .as_u64()
+                    .ok_or_else(|| b2_diag("B2_INVALID_FIELD", node_id, "Bl.v", "provide_byte_array"))?;
+                let b = u8::try_from(n)
+                    .map_err(|_| b2_diag("B2_INVALID_FIELD", node_id, "Bl.v", "byte_out_of_range"))?;
+                bytes.push(b);
+            }
+            Ok(Expr::ByteLit(bytes))
+        }
+        "Ar" => {
+            let elem = b2_req_type(obj, "t", node_id, next)?;
+            let len = b2_req_u32(obj, "n", node_id)?;
+            let elems = decode_expr_array(b2_req_array(obj, "es", node_id)?, node_id, next)?;
+            Ok(Expr::ArrayLit { elem, len, elems })
+        }
+        "C" => {
+            let callee = b2_req_str(obj, "f", node_id)?;
+            let args = decode_expr_array(b2_req_array(obj, "as", node_id)?, node_id, next)?;
+            let ret_type = b2_opt_type(obj, "rt", node_id, next)?;
+            Ok(Expr::Call {
+                callee,
+                args,
+                ret_type,
+            })
+        }
+        "Sv" => {
+            // Disambiguate SimdLaneOp (`op`/`l`/`as`) vs SliceView (`b`/`o`/`n`/`m`).
+            if obj.contains_key("op") {
+                let op = b2_req_str(obj, "op", node_id)?;
+                let elem_type = b2_req_type(obj, "t", node_id, next)?;
+                let lanes = b2_req_u32(obj, "l", node_id)?;
+                let args = decode_expr_array(b2_req_array(obj, "as", node_id)?, node_id, next)?;
+                let rounding = b2_opt_str(obj, "rn", node_id)?;
+                let overflow = b2_opt_str(obj, "ov", node_id)?;
+                Ok(Expr::SimdLaneOp {
+                    op,
+                    elem_type,
+                    lanes,
+                    args,
+                    rounding,
+                    overflow,
+                })
+            } else if obj.contains_key("b")
+                && obj.contains_key("o")
+                && obj.contains_key("n")
+                && obj.contains_key("m")
+            {
+                let base = Box::new(decode_expr_b2(b2_req(obj, "b", node_id)?, node_id, next)?);
+                let offset = Box::new(decode_expr_b2(b2_req(obj, "o", node_id)?, node_id, next)?);
+                let len = Box::new(decode_expr_b2(b2_req(obj, "n", node_id)?, node_id, next)?);
+                let is_mut = b2_req_bool(obj, "m", node_id)?;
+                let elem_type = b2_opt_type(obj, "t", node_id, next)?;
+                Ok(Expr::SliceView {
+                    base,
+                    offset,
+                    len,
+                    is_mut,
+                    elem_type,
+                })
+            } else {
+                Err(b2_diag(
+                    "B2_AMBIGUOUS_SV",
+                    node_id,
+                    "Sv",
+                    "provide_slice_view_or_simd_op_fields",
+                ))
+            }
+        }
+        "Al" => {
+            let op = b2_req_str(obj, "op", node_id)?;
+            let ty = b2_req_type(obj, "t", node_id, next)?;
+            let args = decode_expr_array(b2_req_array(obj, "as", node_id)?, node_id, next)?;
+            let overflow = b2_opt_str(obj, "ov", node_id)?;
+            let rounding = b2_opt_str(obj, "rn", node_id)?;
+            Ok(Expr::ScalarAlu {
+                op,
+                ty,
+                args,
+                overflow,
+                rounding,
+            })
+        }
+        "If" => {
+            let cond = Box::new(decode_expr_b2(b2_req(obj, "c", node_id)?, node_id, next)?);
+            let then_branch = Box::new(decode_expr_b2(b2_req(obj, "th", node_id)?, node_id, next)?);
+            let else_branch = b2_opt_expr(obj, "el", node_id, next)?;
+            Ok(Expr::If {
+                cond,
+                then_branch,
+                else_branch,
+            })
+        }
+        "L" => {
+            let name = b2_req_str(obj, "n", node_id)?;
+            let is_mut = b2_req_bool(obj, "m", node_id)?;
+            let ty = b2_req_type(obj, "t", node_id, next)?;
+            let val = Box::new(decode_expr_b2(b2_req(obj, "v", node_id)?, node_id, next)?);
+            let body = Box::new(decode_expr_b2(b2_req(obj, "b", node_id)?, node_id, next)?);
+            Ok(Expr::Let {
+                name,
+                is_mut,
+                ty,
+                val,
+                body,
+            })
+        }
+        "Rt" => Ok(Expr::Return(Box::new(decode_expr_b2(
+            b2_req(obj, "v", node_id)?,
+            node_id,
+            next,
+        )?))),
+        "Sq" => {
+            let stmts = decode_expr_array(b2_req_array(obj, "ss", node_id)?, node_id, next)?;
+            let tail = b2_opt_expr(obj, "tl", node_id, next)?;
+            Ok(Expr::Seq { stmts, tail })
+        }
+        "Sl" => {
+            let struct_id = b2_req_str(obj, "id", node_id)?;
+            let arr = b2_req_array(obj, "fs", node_id)?;
+            let mut fields = Vec::with_capacity(arr.len());
+            for item in arr {
+                let pair = item.as_array().ok_or_else(|| {
+                    b2_diag("B2_INVALID_FIELD", node_id, "Sl.fs", "provide_field_pair_array")
+                })?;
+                if pair.len() != 2 {
+                    return Err(b2_diag(
+                        "B2_INVALID_FIELD",
+                        node_id,
+                        "Sl.fs",
+                        "expected_two_element_field_pair",
+                    ));
+                }
+                let fname = pair[0].as_str().ok_or_else(|| {
+                    b2_diag("B2_INVALID_FIELD", node_id, "Sl.fs", "provide_field_name_string")
+                })?;
+                let fval = decode_expr_b2(&pair[1], node_id, next)?;
+                fields.push((fname.to_string(), fval));
+            }
+            Ok(Expr::StructLit { struct_id, fields })
+        }
+        "Fd" => Ok(Expr::Field {
+            base: Box::new(decode_expr_b2(b2_req(obj, "b", node_id)?, node_id, next)?),
+            name: b2_req_str(obj, "n", node_id)?,
+        }),
+        "El" => Ok(Expr::EnumLit {
+            enum_id: b2_req_str(obj, "id", node_id)?,
+            variant: b2_req_str(obj, "v", node_id)?,
+            payload: b2_opt_expr(obj, "p", node_id, next)?,
+        }),
+        "X" => {
+            let scrutinee = Box::new(decode_expr_b2(b2_req(obj, "s", node_id)?, node_id, next)?);
+            let arr = b2_req_array(obj, "as", node_id)?;
+            let mut arms = Vec::with_capacity(arr.len());
+            for item in arr {
+                let arm_obj = b2_obj(item, node_id, "match_arm")?;
+                let pat = decode_pattern_b2(b2_req(arm_obj, "p", node_id)?, node_id, next)?;
+                let body = decode_expr_b2(b2_req(arm_obj, "b", node_id)?, node_id, next)?;
+                arms.push(MatchArm { pat, body });
+            }
+            Ok(Expr::Match { scrutinee, arms })
+        }
+        "Ig" => Ok(Expr::IndexGet {
+            base: Box::new(decode_expr_b2(b2_req(obj, "b", node_id)?, node_id, next)?),
+            index: Box::new(decode_expr_b2(b2_req(obj, "i", node_id)?, node_id, next)?),
+            elem_type: b2_req_type(obj, "t", node_id, next)?,
+        }),
+        "Sm" => Ok(Expr::SetMut {
+            target: b2_req_str(obj, "tg", node_id)?,
+            field: b2_opt_str(obj, "f", node_id)?,
+            index: b2_opt_expr(obj, "i", node_id, next)?,
+            val: Box::new(decode_expr_b2(b2_req(obj, "v", node_id)?, node_id, next)?),
+            body: Box::new(decode_expr_b2(b2_req(obj, "b", node_id)?, node_id, next)?),
+        }),
+        "Fr" => Ok(Expr::ForRange {
+            var: b2_req_str(obj, "vr", node_id)?,
+            ty: b2_req_type(obj, "t", node_id, next)?,
+            start: Box::new(decode_expr_b2(b2_req(obj, "st", node_id)?, node_id, next)?),
+            end: Box::new(decode_expr_b2(b2_req(obj, "en", node_id)?, node_id, next)?),
+            step: b2_opt_expr(obj, "sp", node_id, next)?,
+            unroll: b2_opt_u32(obj, "un", node_id)?,
+            invariant: b2_opt_expr(obj, "iv", node_id, next)?,
+            decreases: b2_opt_expr(obj, "dc", node_id, next)?,
+            body: Box::new(decode_expr_b2(b2_req(obj, "b", node_id)?, node_id, next)?),
+        }),
+        "Wh" => Ok(Expr::While {
+            max_iters: b2_req_u32(obj, "mi", node_id)?,
+            invariant: b2_opt_expr(obj, "iv", node_id, next)?,
+            decreases: Box::new(decode_expr_b2(b2_req(obj, "dc", node_id)?, node_id, next)?),
+            cond: Box::new(decode_expr_b2(b2_req(obj, "c", node_id)?, node_id, next)?),
+            body: Box::new(decode_expr_b2(b2_req(obj, "b", node_id)?, node_id, next)?),
+        }),
+        "Br" => Ok(Expr::Break),
+        "Co" => Ok(Expr::Continue),
+        "As" => Ok(Expr::Assert(Box::new(decode_expr_b2(
+            b2_req(obj, "e", node_id)?,
+            node_id,
+            next,
+        )?))),
+        "Ur" => Ok(Expr::Unreachable),
+        other => Err(b2_diag(
+            "B2_UNKNOWN_EXPR_TAG",
+            node_id,
+            other,
+            "use_valid_expr_tag",
+        )),
+    }
+}
+
+/// Exact bijection inverse of `encode_b2_obj`: decode a compact `B2-obj` JSON object into a `TopNode`.
+pub fn decode_b2_obj(val: &serde_json::Value) -> Result<TopNode, AionDiagnostic> {
+    let obj = b2_obj(val, "", "top_node")?;
+    let kind = b2_req_str(obj, "k", "")?;
+    let id = b2_req_str(obj, "i", "")?;
+    let lang_epoch = b2_req_u32(obj, "e", &id)?;
+    let intent = b2_req_str(obj, "in", &id)?;
+    let provenance = decode_provenance_b2(obj, &id)?;
+    let effects = b2_req_str_array(obj, "ef", &id)?;
+
+    match kind.as_str() {
+        "Fn" => {
+            let fp = b2_req_str(obj, "fp", &id)?;
+            let max_depth = b2_opt_u32(obj, "md", &id)?;
+            let inputs = decode_params_b2(obj, "ps", &id)?;
+            let output = decode_param_b2(b2_req(obj, "o", &id)?, &id)?;
+            let requires = match obj.get("req") {
+                None => Vec::new(),
+                Some(v) => {
+                    let arr = v.as_array().ok_or_else(|| {
+                        b2_diag("B2_INVALID_FIELD", &id, "req", "provide_expr_array")
+                    })?;
+                    decode_expr_array(arr, &id, 0)?
+                }
+            };
+            let ensures = match obj.get("ens") {
+                None => Vec::new(),
+                Some(v) => {
+                    let arr = v.as_array().ok_or_else(|| {
+                        b2_diag("B2_INVALID_FIELD", &id, "ens", "provide_expr_array")
+                    })?;
+                    decode_expr_array(arr, &id, 0)?
+                }
+            };
+            let scalar_oracle = match obj.get("or") {
+                None => None,
+                Some(v) => Some(decode_expr_b2(v, &id, 0)?),
+            };
+            let body = decode_expr_b2(b2_req(obj, "b", &id)?, &id, 0)?;
+            Ok(TopNode::Fn(FnNode {
+                lang_epoch,
+                id,
+                intent,
+                provenance,
+                effects,
+                fp,
+                max_depth,
+                inputs,
+                output,
+                requires,
+                ensures,
+                scalar_oracle,
+                body,
+            }))
+        }
+        "Ext" => {
+            if let Some(df) = obj.get("df") {
+                if !df.is_null() {
+                    return Err(b2_diag("B2_INVALID_FIELD", &id, "df", "expected_null_df"));
+                }
+            }
+            Ok(TopNode::ExternCpp(ExternCppNode {
+                lang_epoch,
+                id,
+                intent,
+                provenance,
+                effects,
+                abi: b2_req_str(obj, "ab", &id)?,
+                lib_id: b2_req_str(obj, "li", &id)?,
+                semver: b2_req_str(obj, "sv", &id)?,
+                symbol: b2_req_str(obj, "sy", &id)?,
+                trampoline: b2_req_str(obj, "tr", &id)?,
+                mxcsr_guard: b2_req_bool(obj, "mx", &id)?,
+                vzeroupper: b2_req_bool(obj, "vz", &id)?,
+                inputs: decode_params_b2(obj, "ps", &id)?,
+                output: decode_param_b2(b2_req(obj, "o", &id)?, &id)?,
+            }))
+        }
+        "St" => Ok(TopNode::Struct(StructDecl {
+            lang_epoch,
+            id,
+            intent,
+            provenance,
+            effects,
+            align: b2_req_u32(obj, "al", &id)?,
+            fields: decode_params_b2(obj, "fs", &id)?,
+        })),
+        "En" => {
+            let tag_type = b2_req_type(obj, "tt", &id, 0)?;
+            let exhaustive = b2_req_bool(obj, "ex", &id)?;
+            let vs_arr = b2_req_array(obj, "vs", &id)?;
+            let mut variants = Vec::with_capacity(vs_arr.len());
+            for item in vs_arr {
+                let vobj = b2_obj(item, &id, "enum_variant")?;
+                variants.push(EnumVariant {
+                    name: b2_req_str(vobj, "n", &id)?,
+                    tag: b2_req_i64(vobj, "tg", &id)?,
+                    payload: b2_opt_type(vobj, "pl", &id, 0)?,
+                });
+            }
+            Ok(TopNode::Enum(EnumDecl {
+                lang_epoch,
+                id,
+                intent,
+                provenance,
+                effects,
+                tag_type,
+                exhaustive,
+                variants,
+            }))
+        }
+        other => Err(b2_diag(
+            "B2_UNKNOWN_NODE_TAG",
+            &id,
+            other,
+            "use_fn_ext_st_or_en",
+        )),
+    }
+}
     match pat {
         Pattern::Wild => serde_json::json!({"k": "W"}),
         Pattern::Bind(name) => serde_json::json!({"k": "B", "n": name}),

@@ -14,25 +14,25 @@ use crate::{
     VerifyConfig, collect_callees, make_diag, mangle_fn_id, mangle_type_name, sanitize_filename,
 };
 
-/// Returns `true` when `node` has a fuzzable scalar/slice signature with no `ffi.external` calls.
+/// Returns `true` when `node` has a fuzzable scalar/slice/struct/enum signature with no `ffi.external` calls.
 pub(crate) fn can_fuzz_signature(node: &FnNode, all_nodes: &[TopNode]) -> bool {
     if node.effects.iter().any(|e| e == "ffi.external") {
-        return false;
-    }
-    if !node
-        .inputs
-        .iter()
-        .all(|p| is_fuzzable_scalar(&p.ty) || is_fuzzable_slice(&p.ty))
-    {
-        return false;
-    }
-    if !is_fuzzable_ret(&node.output.ty) {
         return false;
     }
 
     let mut node_map: BTreeMap<&str, &TopNode> = BTreeMap::new();
     for n in all_nodes {
         node_map.insert(n.id(), n);
+    }
+
+    if !node.inputs.iter().all(|p| {
+        is_fuzzable_slice(&p.ty)
+            || is_fuzzable_value_type(&p.ty, &node_map, &mut BTreeSet::new())
+    }) {
+        return false;
+    }
+    if !is_fuzzable_ret(&node.output.ty, &node_map) {
+        return false;
     }
 
     let mut visited = BTreeSet::new();
@@ -57,6 +57,42 @@ pub(crate) fn can_fuzz_signature(node: &FnNode, all_nodes: &[TopNode]) -> bool {
         }
     }
     true
+}
+
+fn is_fuzzable_value_type(
+    ty: &Type,
+    node_map: &BTreeMap<&str, &TopNode>,
+    visiting: &mut BTreeSet<String>,
+) -> bool {
+    if is_fuzzable_scalar(ty) {
+        return true;
+    }
+    match ty {
+        Type::Array { elem, .. } => is_fuzzable_value_type(elem, node_map, visiting),
+        Type::Named(id) => {
+            if !visiting.insert(id.clone()) {
+                return false;
+            }
+            let ok = match node_map.get(id.as_str()) {
+                Some(TopNode::Struct(s)) => s
+                    .fields
+                    .iter()
+                    .all(|f| is_fuzzable_value_type(&f.ty, node_map, visiting)),
+                Some(TopNode::Enum(e)) => {
+                    !e.variants.is_empty()
+                        && is_fuzzable_scalar(&e.tag_type)
+                        && e.variants.iter().all(|v| match &v.payload {
+                            None => true,
+                            Some(pt) => is_fuzzable_value_type(pt, node_map, visiting),
+                        })
+                }
+                _ => false,
+            };
+            visiting.remove(id);
+            ok
+        }
+        _ => false,
+    }
 }
 
 fn is_fuzzable_scalar(ty: &Type) -> bool {
@@ -89,8 +125,8 @@ fn is_slice_len_param(name: &str, ty: &Type) -> bool {
         && matches!(name, "n" | "len" | "count" | "size" | "elems" | "num")
 }
 
-fn is_fuzzable_ret(ty: &Type) -> bool {
-    is_fuzzable_scalar(ty) || *ty == Type::Unit || matches!(ty, Type::Array { elem, .. } if is_fuzzable_scalar(elem))
+fn is_fuzzable_ret(ty: &Type, node_map: &BTreeMap<&str, &TopNode>) -> bool {
+    *ty == Type::Unit || is_fuzzable_value_type(ty, node_map, &mut BTreeSet::new())
 }
 
 /// Compile and execute a standalone C++23 ASan/UBSan fuzz & differential-oracle harness.
@@ -240,26 +276,70 @@ pub(crate) fn emit_fuzz_cpp(node: &FnNode, all_nodes: &[TopNode], fuzz_runs: u32
 
     emit_runtime_types(&mut out);
 
-    let mut enums: BTreeMap<&str, &EnumDecl> = BTreeMap::new();
+    let mut all_structs: BTreeMap<&str, &StructDecl> = BTreeMap::new();
+    let mut all_enums: BTreeMap<&str, &EnumDecl> = BTreeMap::new();
+    let mut node_map: BTreeMap<&str, &TopNode> = BTreeMap::new();
     for n in all_nodes {
+        node_map.insert(n.id(), n);
         match n {
             TopNode::Enum(e) => {
-                enums.insert(e.id.as_str(), e);
-                emit_cpp_enum(&mut out, e)?;
+                all_enums.insert(e.id.as_str(), e);
             }
-            TopNode::Struct(s) => emit_cpp_struct(&mut out, s)?,
+            TopNode::Struct(s) => {
+                all_structs.insert(s.id.as_str(), s);
+            }
             _ => {}
         }
     }
 
     // Forward-declare all reachable FnNodes.
-    let mut node_map: BTreeMap<&str, &TopNode> = BTreeMap::new();
-    for n in all_nodes {
-        node_map.insert(n.id(), n);
-    }
     let mut reachable = Vec::new();
     let mut visited = BTreeSet::new();
     collect_fuzz_closure(node, &node_map, &mut visited, &mut reachable)?;
+
+    // Collect only referenced StructDecl/EnumDecl in topological dependency order.
+    let mut root_type_ids: BTreeSet<&str> = BTreeSet::new();
+    for f in &reachable {
+        collect_fn_type_refs(f, &mut root_type_ids);
+    }
+    for req in &node.requires {
+        collect_expr_type_refs(req, &mut root_type_ids);
+    }
+    for ens in &node.ensures {
+        collect_expr_type_refs(ens, &mut root_type_ids);
+    }
+    if let Some(oracle) = &node.scalar_oracle {
+        collect_expr_type_refs(oracle, &mut root_type_ids);
+    }
+
+    let mut ordered_types: Vec<TypeDeclRef<'_>> = Vec::new();
+    let mut ty_visiting: BTreeSet<&str> = BTreeSet::new();
+    let mut ty_emitted: BTreeSet<&str> = BTreeSet::new();
+    for ty_id in root_type_ids {
+        collect_type_decl_topo(
+            ty_id,
+            &all_structs,
+            &all_enums,
+            &mut ty_visiting,
+            &mut ty_emitted,
+            &mut ordered_types,
+        )?;
+    }
+
+    let mut structs: BTreeMap<&str, &StructDecl> = BTreeMap::new();
+    let mut enums: BTreeMap<&str, &EnumDecl> = BTreeMap::new();
+    for decl in &ordered_types {
+        match *decl {
+            TypeDeclRef::Struct(s) => {
+                structs.insert(s.id.as_str(), s);
+                emit_cpp_struct(&mut out, s)?;
+            }
+            TypeDeclRef::Enum(e) => {
+                enums.insert(e.id.as_str(), e);
+                emit_cpp_enum(&mut out, e)?;
+            }
+        }
+    }
 
     for f in &reachable {
         out.push_str(&format!("{};\n", format_cpp_sig(f, &mangle_fn_id(&f.id))?));
@@ -267,19 +347,402 @@ pub(crate) fn emit_fuzz_cpp(node: &FnNode, all_nodes: &[TopNode], fuzz_runs: u32
     out.push('\n');
 
     for f in &reachable {
-        emit_cpp_fn(&mut out, f, &mangle_fn_id(&f.id), &f.body, &enums)?;
+        emit_cpp_fn(&mut out, f, &mangle_fn_id(&f.id), &f.body, &structs, &enums)?;
         out.push('\n');
     }
 
     if let Some(oracle_expr) = &node.scalar_oracle {
         let oracle_name = format!("aion_oracle_{}", sanitize_filename(&node.id));
-        emit_cpp_fn(&mut out, node, &oracle_name, oracle_expr, &enums)?;
+        emit_cpp_fn(&mut out, node, &oracle_name, oracle_expr, &structs, &enums)?;
         out.push('\n');
     }
 
     emit_fuzz_helpers(&mut out);
-    emit_fuzz_main(&mut out, node, fuzz_runs, &enums)?;
+    for decl in &ordered_types {
+        emit_cpp_type_fuzz_helpers(&mut out, *decl)?;
+    }
+    emit_fuzz_main(&mut out, node, fuzz_runs, &structs, &enums)?;
     Some(out)
+}
+
+#[derive(Clone, Copy)]
+enum TypeDeclRef<'a> {
+    Struct(&'a StructDecl),
+    Enum(&'a EnumDecl),
+}
+
+fn collect_type_refs_from_type<'a>(ty: &'a Type, out: &mut BTreeSet<&'a str>) {
+    match ty {
+        Type::Named(id) => {
+            out.insert(id.as_str());
+        }
+        Type::Array { elem, .. }
+        | Type::Slice { elem }
+        | Type::SliceMut { elem }
+        | Type::Vec { elem, .. } => collect_type_refs_from_type(elem, out),
+        _ => {}
+    }
+}
+
+fn collect_pattern_type_refs<'a>(pat: &'a Pattern, out: &mut BTreeSet<&'a str>) {
+    if let Pattern::Enum {
+        enum_id, payload, ..
+    } = pat
+    {
+        out.insert(enum_id.as_str());
+        if let Some(inner) = payload {
+            collect_pattern_type_refs(inner, out);
+        }
+    }
+}
+
+fn collect_expr_type_refs<'a>(expr: &'a Expr, out: &mut BTreeSet<&'a str>) {
+    match expr {
+        Expr::Unit
+        | Expr::Ref(_)
+        | Expr::Lit(_)
+        | Expr::ByteLit(_)
+        | Expr::Break
+        | Expr::Continue
+        | Expr::Unreachable => {}
+        Expr::ArrayLit { elem, elems, .. } => {
+            collect_type_refs_from_type(elem, out);
+            for e in elems {
+                collect_expr_type_refs(e, out);
+            }
+        }
+        Expr::Call { args, ret_type, .. } => {
+            if let Some(rt) = ret_type {
+                collect_type_refs_from_type(rt, out);
+            }
+            for a in args {
+                collect_expr_type_refs(a, out);
+            }
+        }
+        Expr::SliceView {
+            base,
+            offset,
+            len,
+            elem_type,
+            ..
+        } => {
+            if let Some(et) = elem_type {
+                collect_type_refs_from_type(et, out);
+            }
+            collect_expr_type_refs(base, out);
+            collect_expr_type_refs(offset, out);
+            collect_expr_type_refs(len, out);
+        }
+        Expr::ScalarAlu { ty, args, .. } => {
+            collect_type_refs_from_type(ty, out);
+            for a in args {
+                collect_expr_type_refs(a, out);
+            }
+        }
+        Expr::SimdLaneOp {
+            elem_type, args, ..
+        } => {
+            collect_type_refs_from_type(elem_type, out);
+            for a in args {
+                collect_expr_type_refs(a, out);
+            }
+        }
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            collect_expr_type_refs(cond, out);
+            collect_expr_type_refs(then_branch, out);
+            if let Some(eb) = else_branch {
+                collect_expr_type_refs(eb, out);
+            }
+        }
+        Expr::Let { ty, val, body, .. } => {
+            collect_type_refs_from_type(ty, out);
+            collect_expr_type_refs(val, out);
+            collect_expr_type_refs(body, out);
+        }
+        Expr::Return(e) | Expr::Assert(e) => collect_expr_type_refs(e, out),
+        Expr::Seq { stmts, tail } => {
+            for s in stmts {
+                collect_expr_type_refs(s, out);
+            }
+            if let Some(t) = tail {
+                collect_expr_type_refs(t, out);
+            }
+        }
+        Expr::StructLit { struct_id, fields } => {
+            out.insert(struct_id.as_str());
+            for (_, v) in fields {
+                collect_expr_type_refs(v, out);
+            }
+        }
+        Expr::Field { base, .. } => collect_expr_type_refs(base, out),
+        Expr::EnumLit {
+            enum_id, payload, ..
+        } => {
+            out.insert(enum_id.as_str());
+            if let Some(p) = payload {
+                collect_expr_type_refs(p, out);
+            }
+        }
+        Expr::Match { scrutinee, arms } => {
+            collect_expr_type_refs(scrutinee, out);
+            for arm in arms {
+                collect_pattern_type_refs(&arm.pat, out);
+                collect_expr_type_refs(&arm.body, out);
+            }
+        }
+        Expr::IndexGet {
+            base,
+            index,
+            elem_type,
+        } => {
+            collect_type_refs_from_type(elem_type, out);
+            collect_expr_type_refs(base, out);
+            collect_expr_type_refs(index, out);
+        }
+        Expr::SetMut {
+            index, val, body, ..
+        } => {
+            if let Some(idx) = index {
+                collect_expr_type_refs(idx, out);
+            }
+            collect_expr_type_refs(val, out);
+            collect_expr_type_refs(body, out);
+        }
+        Expr::ForRange {
+            ty,
+            start,
+            end,
+            step,
+            invariant,
+            decreases,
+            body,
+            ..
+        } => {
+            collect_type_refs_from_type(ty, out);
+            collect_expr_type_refs(start, out);
+            collect_expr_type_refs(end, out);
+            if let Some(s) = step {
+                collect_expr_type_refs(s, out);
+            }
+            if let Some(inv) = invariant {
+                collect_expr_type_refs(inv, out);
+            }
+            if let Some(dec) = decreases {
+                collect_expr_type_refs(dec, out);
+            }
+            collect_expr_type_refs(body, out);
+        }
+        Expr::While {
+            invariant,
+            decreases,
+            cond,
+            body,
+            ..
+        } => {
+            if let Some(inv) = invariant {
+                collect_expr_type_refs(inv, out);
+            }
+            collect_expr_type_refs(decreases, out);
+            collect_expr_type_refs(cond, out);
+            collect_expr_type_refs(body, out);
+        }
+    }
+}
+
+fn collect_fn_type_refs<'a>(f: &'a FnNode, out: &mut BTreeSet<&'a str>) {
+    for p in &f.inputs {
+        collect_type_refs_from_type(&p.ty, out);
+    }
+    collect_type_refs_from_type(&f.output.ty, out);
+    collect_expr_type_refs(&f.body, out);
+}
+
+fn collect_type_decl_topo<'a>(
+    ty_id: &str,
+    all_structs: &BTreeMap<&'a str, &'a StructDecl>,
+    all_enums: &BTreeMap<&'a str, &'a EnumDecl>,
+    visiting: &mut BTreeSet<&'a str>,
+    emitted: &mut BTreeSet<&'a str>,
+    out: &mut Vec<TypeDeclRef<'a>>,
+) -> Option<()> {
+    if emitted.contains(ty_id) {
+        return Some(());
+    }
+    if let Some((&canonical_id, &s)) = all_structs.get_key_value(ty_id) {
+        if !visiting.insert(canonical_id) {
+            return None;
+        }
+        let mut deps = BTreeSet::new();
+        for f in &s.fields {
+            collect_type_refs_from_type(&f.ty, &mut deps);
+        }
+        for dep in deps {
+            collect_type_decl_topo(dep, all_structs, all_enums, visiting, emitted, out)?;
+        }
+        visiting.remove(canonical_id);
+        emitted.insert(canonical_id);
+        out.push(TypeDeclRef::Struct(s));
+        Some(())
+    } else if let Some((&canonical_id, &e)) = all_enums.get_key_value(ty_id) {
+        if !visiting.insert(canonical_id) {
+            return None;
+        }
+        let mut deps = BTreeSet::new();
+        collect_type_refs_from_type(&e.tag_type, &mut deps);
+        for v in &e.variants {
+            if let Some(pl) = &v.payload {
+                collect_type_refs_from_type(pl, &mut deps);
+            }
+        }
+        for dep in deps {
+            collect_type_decl_topo(dep, all_structs, all_enums, visiting, emitted, out)?;
+        }
+        visiting.remove(canonical_id);
+        emitted.insert(canonical_id);
+        out.push(TypeDeclRef::Enum(e));
+        Some(())
+    } else {
+        None
+    }
+}
+
+fn cpp_i64_lit(v: i64) -> String {
+    if v == i64::MIN {
+        "(-INT64_C(9223372036854775807) - 1)".to_owned()
+    } else {
+        v.to_string()
+    }
+}
+
+fn emit_cpp_type_fuzz_helpers(out: &mut String, decl: TypeDeclRef<'_>) -> Option<()> {
+    match decl {
+        TypeDeclRef::Struct(s) => {
+            let mname = mangle_type_name(&s.id);
+            out.push_str(&format!(
+                "[[maybe_unused]] static inline {mname} aion_gen_{mname}(std::uint32_t iter, std::uint32_t param_idx, std::uint32_t edge_runs, std::uint64_t& rng) {{\n"
+            ));
+            out.push_str(&format!("    {mname} __v{{}};\n"));
+            for (idx, f) in s.fields.iter().enumerate() {
+                let pexpr = format!("(param_idx + {idx}u)");
+                let gen = fuzz_gen_expr(&f.ty, &pexpr, 0)?;
+                out.push_str(&format!("    __v.{} = {gen};\n", mangle_var(&f.name)));
+            }
+            out.push_str("    return __v;\n}\n\n");
+
+            out.push_str(&format!(
+                "[[maybe_unused]] static inline bool aion_eq_{mname}(const {mname}& __a, const {mname}& __b) {{\n"
+            ));
+            for f in &s.fields {
+                let fname = mangle_var(&f.name);
+                let eq = emit_cpp_val_eq(&f.ty, &format!("__a.{fname}"), &format!("__b.{fname}"), 0)?;
+                out.push_str(&format!("    if (!({eq})) return false;\n"));
+            }
+            out.push_str("    return true;\n}\n\n");
+            Some(())
+        }
+        TypeDeclRef::Enum(e) => {
+            if e.variants.is_empty() {
+                return None;
+            }
+            let mname = mangle_type_name(&e.id);
+            let tag_ct = cpp_type(&e.tag_type)?;
+            let n_vars = e.variants.len();
+            out.push_str(&format!(
+                "[[maybe_unused]] static inline {mname} aion_gen_{mname}(std::uint32_t iter, std::uint32_t param_idx, std::uint32_t edge_runs, std::uint64_t& rng) {{\n"
+            ));
+            out.push_str(&format!("    {mname} __v{{}};\n"));
+            out.push_str(&format!(
+                "    const std::uint64_t __pick = (iter < edge_runs) ? ((static_cast<std::uint64_t>(iter) + static_cast<std::uint64_t>(param_idx)) % UINT64_C({n_vars})) : (xorshift64(rng) % UINT64_C({n_vars}));\n"
+            ));
+            out.push_str("    switch (__pick) {\n");
+            for (idx, v) in e.variants.iter().enumerate() {
+                out.push_str(&format!("        case {idx}ULL:\n"));
+                out.push_str(&format!(
+                    "            __v.tag = static_cast<{tag_ct}>({});\n",
+                    cpp_i64_lit(v.tag)
+                ));
+                if let Some(pl_ty) = &v.payload {
+                    let pexpr = format!("(param_idx + {}u)", idx + 1);
+                    let gen = fuzz_gen_expr(pl_ty, &pexpr, 0)?;
+                    out.push_str(&format!(
+                        "            __v.payload_{} = {gen};\n",
+                        mangle_var(&v.name)
+                    ));
+                }
+                out.push_str("            break;\n");
+            }
+            out.push_str("        default:\n");
+            out.push_str(&format!(
+                "            __v.tag = static_cast<{tag_ct}>({});\n",
+                cpp_i64_lit(e.variants[0].tag)
+            ));
+            out.push_str("            break;\n");
+            out.push_str("    }\n");
+            out.push_str("    return __v;\n}\n\n");
+
+            out.push_str(&format!(
+                "[[maybe_unused]] static inline bool aion_eq_{mname}(const {mname}& __a, const {mname}& __b) {{\n"
+            ));
+            out.push_str("    if (__a.tag != __b.tag) return false;\n");
+            out.push_str("    switch (__a.tag) {\n");
+            for v in &e.variants {
+                out.push_str(&format!(
+                    "        case static_cast<{tag_ct}>({}):\n",
+                    cpp_i64_lit(v.tag)
+                ));
+                if let Some(pl_ty) = &v.payload {
+                    let pv = mangle_var(&v.name);
+                    let eq = emit_cpp_val_eq(
+                        pl_ty,
+                        &format!("__a.payload_{pv}"),
+                        &format!("__b.payload_{pv}"),
+                        0,
+                    )?;
+                    out.push_str(&format!("            return ({eq});\n"));
+                } else {
+                    out.push_str("            return true;\n");
+                }
+            }
+            out.push_str("        default:\n");
+            out.push_str("            return true;\n");
+            out.push_str("    }\n}\n\n");
+            Some(())
+        }
+    }
+}
+
+fn emit_cpp_val_eq(ty: &Type, a: &str, b: &str, depth: usize) -> Option<String> {
+    match ty {
+        Type::F32 => Some(format!("eq_bits_f32({a}, {b})")),
+        Type::F64 => Some(format!("eq_bits_f64({a}, {b})")),
+        Type::U8
+        | Type::U16
+        | Type::U32
+        | Type::U64
+        | Type::I8
+        | Type::I16
+        | Type::I32
+        | Type::I64
+        | Type::Bool => Some(format!("({a} == {b})")),
+        Type::Named(id) => Some(format!("aion_eq_{}({a}, {b})", mangle_type_name(id))),
+        Type::Array { elem, len } => {
+            let idx = format!("__ei_{depth}");
+            let inner = emit_cpp_val_eq(
+                elem,
+                &format!("({a})[{idx}]"),
+                &format!("({b})[{idx}]"),
+                depth + 1,
+            )?;
+            Some(format!(
+                "([&]() {{ for (std::size_t {idx} = 0; {idx} < {len}; ++{idx}) {{ if (!({inner})) return false; }} return true; }}())"
+            ))
+        }
+        _ => None,
+    }
 }
 
 fn collect_fuzz_closure<'a>(
@@ -341,6 +804,7 @@ fn emit_cpp_fn(
     f: &FnNode,
     name: &str,
     body: &Expr,
+    structs: &BTreeMap<&str, &StructDecl>,
     enums: &BTreeMap<&str, &EnumDecl>,
 ) -> Option<()> {
     let sig = format_cpp_sig(f, name)?;
@@ -353,7 +817,7 @@ fn emit_cpp_fn(
     out.push_str("    bool __returning = false;\n");
     out.push_str("    (void)__fuel; (void)__returning;\n");
     out.push_str("    do {\n");
-    emit_cpp_stmt(out, body, !is_unit, true, 2, enums)?;
+    emit_cpp_stmt(out, body, !is_unit, true, 2, structs, enums)?;
     out.push_str("    } while (false);\n");
     if !is_unit {
         out.push_str("    return __aion_ret;\n");
@@ -368,6 +832,7 @@ fn emit_cpp_stmt(
     has_ret: bool,
     is_tail: bool,
     indent: usize,
+    structs: &BTreeMap<&str, &StructDecl>,
     enums: &BTreeMap<&str, &EnumDecl>,
 ) -> Option<()> {
     let pad = "    ".repeat(indent);
@@ -383,10 +848,10 @@ fn emit_cpp_stmt(
             let ct = cpp_type(ty)?;
             let mut_kw = if *is_mut { "" } else { "const " };
             let vname = mangle_var(name);
-            let val_cpp = emit_cpp_expr(val, enums, "", "")?;
+            let val_cpp = emit_cpp_expr(val, structs, enums, "", "")?;
             out.push_str(&format!("{pad}[[maybe_unused]] {mut_kw}{ct} {vname} = {val_cpp};\n"));
             if !matches!(body.as_ref(), Expr::Unit) {
-                emit_cpp_stmt(out, body, has_ret, is_tail, indent, enums)?;
+                emit_cpp_stmt(out, body, has_ret, is_tail, indent, structs, enums)?;
             }
             Some(())
         }
@@ -403,22 +868,22 @@ fn emit_cpp_stmt(
                 lhs.push_str(&mangle_var(f));
             }
             if let Some(idx) = index {
-                let idx_cpp = emit_cpp_expr(idx, enums, "", "")?;
+                let idx_cpp = emit_cpp_expr(idx, structs, enums, "", "")?;
                 lhs.push_str(&format!("[static_cast<std::size_t>({idx_cpp})]"));
             }
-            let val_cpp = emit_cpp_expr(val, enums, "", "")?;
+            let val_cpp = emit_cpp_expr(val, structs, enums, "", "")?;
             out.push_str(&format!("{pad}{lhs} = {val_cpp};\n"));
             if !matches!(body.as_ref(), Expr::Unit) {
-                emit_cpp_stmt(out, body, has_ret, is_tail, indent, enums)?;
+                emit_cpp_stmt(out, body, has_ret, is_tail, indent, structs, enums)?;
             }
             Some(())
         }
         Expr::Return(inner) => {
             if has_ret {
-                let inner_cpp = emit_cpp_expr(inner, enums, "", "")?;
+                let inner_cpp = emit_cpp_expr(inner, structs, enums, "", "")?;
                 out.push_str(&format!("{pad}__aion_ret = {inner_cpp};\n"));
             } else if !matches!(inner.as_ref(), Expr::Unit) {
-                let inner_cpp = emit_cpp_expr(inner, enums, "", "")?;
+                let inner_cpp = emit_cpp_expr(inner, structs, enums, "", "")?;
                 out.push_str(&format!("{pad}static_cast<void>({inner_cpp});\n"));
             }
             out.push_str(&format!("{pad}__returning = true;\n"));
@@ -434,7 +899,7 @@ fn emit_cpp_stmt(
             Some(())
         }
         Expr::Assert(inner) => {
-            let inner_cpp = emit_cpp_expr(inner, enums, "", "")?;
+            let inner_cpp = emit_cpp_expr(inner, structs, enums, "", "")?;
             out.push_str(&format!("{pad}if (!({inner_cpp})) {{ std::fprintf(stderr, \"assert failed\\n\"); std::exit(2); }}\n"));
             Some(())
         }
@@ -447,18 +912,18 @@ fn emit_cpp_stmt(
             then_branch,
             else_branch,
         } => {
-            let cond_cpp = emit_cpp_expr(cond, enums, "", "")?;
+            let cond_cpp = emit_cpp_expr(cond, structs, enums, "", "")?;
             out.push_str(&format!("{pad}if ({cond_cpp}) {{\n"));
-            emit_cpp_stmt(out, then_branch, has_ret, is_tail, indent + 1, enums)?;
+            emit_cpp_stmt(out, then_branch, has_ret, is_tail, indent + 1, structs, enums)?;
             if let Some(eb) = else_branch {
                 out.push_str(&format!("{pad}}} else {{\n"));
-                emit_cpp_stmt(out, eb, has_ret, is_tail, indent + 1, enums)?;
+                emit_cpp_stmt(out, eb, has_ret, is_tail, indent + 1, structs, enums)?;
             }
             out.push_str(&format!("{pad}}}\n"));
             Some(())
         }
         Expr::Match { scrutinee, arms } => {
-            let scrut_cpp = emit_cpp_expr(scrutinee, enums, "", "")?;
+            let scrut_cpp = emit_cpp_expr(scrutinee, structs, enums, "", "")?;
             out.push_str(&format!("{pad}{{\n"));
             out.push_str(&format!("{pad}    const auto __scrut = ({scrut_cpp});\n"));
             for (i, arm) in arms.iter().enumerate() {
@@ -466,7 +931,7 @@ fn emit_cpp_stmt(
                 let kw = if i == 0 { "if" } else { "else if" };
                 out.push_str(&format!("{pad}    {kw} ({cond_cpp}) {{\n"));
                 emit_cpp_pat_binds(out, &arm.pat, "__scrut", enums, indent + 2)?;
-                emit_cpp_stmt(out, &arm.body, has_ret, is_tail, indent + 2, enums)?;
+                emit_cpp_stmt(out, &arm.body, has_ret, is_tail, indent + 2, structs, enums)?;
                 out.push_str(&format!("{pad}    }}\n"));
             }
             out.push_str(&format!("{pad}}}\n"));
@@ -483,29 +948,29 @@ fn emit_cpp_stmt(
         } => {
             let ct = cpp_type(ty)?;
             let vname = mangle_var(var);
-            let start_cpp = emit_cpp_expr(start, enums, "", "")?;
-            let end_cpp = emit_cpp_expr(end, enums, "", "")?;
+            let start_cpp = emit_cpp_expr(start, structs, enums, "", "")?;
+            let end_cpp = emit_cpp_expr(end, structs, enums, "", "")?;
             let step_cpp = match step {
-                Some(s) => emit_cpp_expr(s, enums, "", "")?,
+                Some(s) => emit_cpp_expr(s, structs, enums, "", "")?,
                 None => format!("static_cast<{ct}>(1)"),
             };
             out.push_str(&format!(
                 "{pad}for ({ct} {vname} = {start_cpp}; {vname} < {end_cpp}; {vname} = static_cast<{ct}>({vname} + ({step_cpp}))) {{\n"
             ));
-            emit_cpp_stmt(out, body, has_ret, false, indent + 1, enums)?;
+            emit_cpp_stmt(out, body, has_ret, false, indent + 1, structs, enums)?;
             out.push_str(&format!("{pad}    if (__returning) break;\n"));
             out.push_str(&format!("{pad}}}\n"));
             out.push_str(&format!("{pad}if (__returning) break;\n"));
             Some(())
         }
         Expr::While { cond, body, .. } => {
-            let cond_cpp = emit_cpp_expr(cond, enums, "", "")?;
+            let cond_cpp = emit_cpp_expr(cond, structs, enums, "", "")?;
             out.push_str(&format!("{pad}while ({cond_cpp}) {{\n"));
             out.push_str(&format!(
                 "{pad}    if (__fuel == 0u) {{ std::fprintf(stderr, \"fuel exhausted\\n\"); std::exit(4); }}\n"
             ));
             out.push_str(&format!("{pad}    --__fuel;\n"));
-            emit_cpp_stmt(out, body, has_ret, false, indent + 1, enums)?;
+            emit_cpp_stmt(out, body, has_ret, false, indent + 1, structs, enums)?;
             out.push_str(&format!("{pad}    if (__returning) break;\n"));
             out.push_str(&format!("{pad}}}\n"));
             out.push_str(&format!("{pad}if (__returning) break;\n"));
@@ -513,15 +978,15 @@ fn emit_cpp_stmt(
         }
         Expr::Seq { stmts, tail } => {
             for s in stmts {
-                emit_cpp_stmt(out, s, has_ret, false, indent, enums)?;
+                emit_cpp_stmt(out, s, has_ret, false, indent, structs, enums)?;
             }
             if let Some(t) = tail {
-                emit_cpp_stmt(out, t, has_ret, is_tail, indent, enums)?;
+                emit_cpp_stmt(out, t, has_ret, is_tail, indent, structs, enums)?;
             }
             Some(())
         }
         other => {
-            let val_cpp = emit_cpp_expr(other, enums, "", "")?;
+            let val_cpp = emit_cpp_expr(other, structs, enums, "", "")?;
             if is_tail && has_ret {
                 out.push_str(&format!("{pad}__aion_ret = {val_cpp};\n"));
                 out.push_str(&format!("{pad}__returning = true;\n"));
@@ -536,6 +1001,7 @@ fn emit_cpp_stmt(
 
 fn emit_cpp_expr(
     expr: &Expr,
+    structs: &BTreeMap<&str, &StructDecl>,
     enums: &BTreeMap<&str, &EnumDecl>,
     override_name: &str,
     override_expr: &str,
@@ -561,14 +1027,14 @@ fn emit_cpp_expr(
         Expr::ArrayLit { elem, len, elems } => {
             let mut items = Vec::with_capacity(elems.len());
             for e in elems {
-                items.push(emit_cpp_expr(e, enums, override_name, override_expr)?);
+                items.push(emit_cpp_expr(e, structs, enums, override_name, override_expr)?);
             }
             Some(format!("std::array<{}, {len}>{{{}}}", cpp_type(elem)?, items.join(", ")))
         }
         Expr::Call { callee, args, .. } => {
             let mut items = Vec::with_capacity(args.len());
             for a in args {
-                items.push(emit_cpp_expr(a, enums, override_name, override_expr)?);
+                items.push(emit_cpp_expr(a, structs, enums, override_name, override_expr)?);
             }
             Some(format!("{}({})", mangle_fn_id(callee), items.join(", ")))
         }
@@ -581,7 +1047,7 @@ fn emit_cpp_expr(
         } => {
             let mut items = Vec::with_capacity(args.len());
             for a in args {
-                items.push(emit_cpp_expr(a, enums, override_name, override_expr)?);
+                items.push(emit_cpp_expr(a, structs, enums, override_name, override_expr)?);
             }
             emit_cpp_alu(op, ty, &items, overflow.as_deref())
         }
@@ -592,9 +1058,9 @@ fn emit_cpp_expr(
             is_mut,
             ..
         } => {
-            let b = emit_cpp_expr(base, enums, override_name, override_expr)?;
-            let o = emit_cpp_expr(offset, enums, override_name, override_expr)?;
-            let l = emit_cpp_expr(len, enums, override_name, override_expr)?;
+            let b = emit_cpp_expr(base, structs, enums, override_name, override_expr)?;
+            let o = emit_cpp_expr(offset, structs, enums, override_name, override_expr)?;
+            let l = emit_cpp_expr(len, structs, enums, override_name, override_expr)?;
             let helper = if *is_mut {
                 "aion_make_slice_mut"
             } else {
@@ -615,7 +1081,7 @@ fn emit_cpp_expr(
             let ct = cpp_type(elem_type)?;
             let mut items = Vec::with_capacity(args.len());
             for a in args {
-                items.push(emit_cpp_expr(a, enums, override_name, override_expr)?);
+                items.push(emit_cpp_expr(a, structs, enums, override_name, override_expr)?);
             }
             let wrap = overflow.as_deref() == Some("wrap");
             match op.as_str() {
@@ -656,9 +1122,9 @@ fn emit_cpp_expr(
             then_branch,
             else_branch,
         } => {
-            let c = emit_cpp_expr(cond, enums, override_name, override_expr)?;
-            let t = emit_cpp_expr(then_branch, enums, override_name, override_expr)?;
-            let e = emit_cpp_expr(else_branch.as_deref()?, enums, override_name, override_expr)?;
+            let c = emit_cpp_expr(cond, structs, enums, override_name, override_expr)?;
+            let t = emit_cpp_expr(then_branch, structs, enums, override_name, override_expr)?;
+            let e = emit_cpp_expr(else_branch.as_deref()?, structs, enums, override_name, override_expr)?;
             Some(format!("(({c}) ? ({t}) : ({e}))"))
         }
         Expr::Let {
@@ -671,20 +1137,31 @@ fn emit_cpp_expr(
             let mut_kw = if *is_mut { "" } else { "const " };
             let ct = cpp_type(ty)?;
             let vname = mangle_var(name);
-            let v = emit_cpp_expr(val, enums, override_name, override_expr)?;
-            let b = emit_cpp_expr(body, enums, override_name, override_expr)?;
+            let v = emit_cpp_expr(val, structs, enums, override_name, override_expr)?;
+            let b = emit_cpp_expr(body, structs, enums, override_name, override_expr)?;
             Some(format!("([&]() {{ [[maybe_unused]] {mut_kw}{ct} {vname} = {v}; return {b}; }}())"))
         }
         Expr::StructLit { struct_id, fields } => {
-            let mut parts = Vec::with_capacity(fields.len());
+            let mut field_map: BTreeMap<&str, String> = BTreeMap::new();
             for (name, val) in fields {
-                let v = emit_cpp_expr(val, enums, override_name, override_expr)?;
+                let v = emit_cpp_expr(val, structs, enums, override_name, override_expr)?;
+                field_map.insert(name.as_str(), v);
+            }
+            let mut parts = Vec::with_capacity(fields.len());
+            if let Some(decl) = structs.get(struct_id.as_str()) {
+                for f in &decl.fields {
+                    if let Some(v) = field_map.remove(f.name.as_str()) {
+                        parts.push(format!(".{} = {v}", mangle_var(&f.name)));
+                    }
+                }
+            }
+            for (name, v) in field_map {
                 parts.push(format!(".{} = {v}", mangle_var(name)));
             }
             Some(format!("{}{{{}}}", mangle_type_name(struct_id), parts.join(", ")))
         }
         Expr::Field { base, name } => {
-            let b = emit_cpp_expr(base, enums, override_name, override_expr)?;
+            let b = emit_cpp_expr(base, structs, enums, override_name, override_expr)?;
             Some(format!("({b}).{}", mangle_var(name)))
         }
         Expr::EnumLit {
@@ -694,35 +1171,36 @@ fn emit_cpp_expr(
         } => {
             let decl = enums.get(enum_id.as_str())?;
             let var = decl.variants.iter().find(|v| v.name == *variant)?;
-            let mut init = format!(".tag = {}", var.tag);
+            let tag_ct = cpp_type(&decl.tag_type)?;
+            let mut init = format!(".tag = static_cast<{tag_ct}>({})", cpp_i64_lit(var.tag));
             if let Some(p) = payload {
-                let pv = emit_cpp_expr(p, enums, override_name, override_expr)?;
+                let pv = emit_cpp_expr(p, structs, enums, override_name, override_expr)?;
                 init.push_str(&format!(", .payload_{} = {pv}", mangle_var(variant)));
             }
             Some(format!("{}{{{init}}}", mangle_type_name(enum_id)))
         }
         Expr::IndexGet { base, index, .. } => {
-            let b = emit_cpp_expr(base, enums, override_name, override_expr)?;
-            let i = emit_cpp_expr(index, enums, override_name, override_expr)?;
+            let b = emit_cpp_expr(base, structs, enums, override_name, override_expr)?;
+            let i = emit_cpp_expr(index, structs, enums, override_name, override_expr)?;
             Some(format!("({b})[static_cast<std::size_t>({i})]"))
         }
         Expr::Seq { stmts, tail } => {
             let mut buf = String::new();
             for s in stmts {
-                emit_cpp_stmt(&mut buf, s, false, false, 0, enums)?;
+                emit_cpp_stmt(&mut buf, s, false, false, 0, structs, enums)?;
             }
-            let t = emit_cpp_expr(tail.as_deref()?, enums, override_name, override_expr)?;
+            let t = emit_cpp_expr(tail.as_deref()?, structs, enums, override_name, override_expr)?;
             let compact = buf.lines().collect::<Vec<_>>().join(" ");
             Some(format!("([&]() {{ {compact} return {t}; }}())"))
         }
         Expr::Match { scrutinee, arms } => {
-            let s = emit_cpp_expr(scrutinee, enums, override_name, override_expr)?;
+            let s = emit_cpp_expr(scrutinee, structs, enums, override_name, override_expr)?;
             let mut buf = format!("([&]() {{ const auto __scrut = ({s}); ");
             for (i, arm) in arms.iter().enumerate() {
                 let cond = emit_cpp_pat_cond(&arm.pat, "__scrut", enums)?;
                 let mut binds = String::new();
                 emit_cpp_pat_binds(&mut binds, &arm.pat, "__scrut", enums, 0)?;
-                let b = emit_cpp_expr(&arm.body, enums, override_name, override_expr)?;
+                let b = emit_cpp_expr(&arm.body, structs, enums, override_name, override_expr)?;
                 let kw = if i == 0 { "if" } else { "else if" };
                 buf.push_str(&format!("{kw} ({cond}) {{ {} return {b}; }} ", binds.trim()));
             }
@@ -749,11 +1227,22 @@ fn emit_cpp_pat_cond(
         Pattern::Wild | Pattern::Bind(_) => Some("true".to_owned()),
         Pattern::Lit(lit) => Some(format!("({scrut} == {})", emit_cpp_lit(lit))),
         Pattern::Enum {
-            enum_id, variant, ..
+            enum_id,
+            variant,
+            payload,
         } => {
             let decl = enums.get(enum_id.as_str())?;
             let var = decl.variants.iter().find(|v| v.name == *variant)?;
-            Some(format!("({scrut}.tag == {})", var.tag))
+            let tag_ct = cpp_type(&decl.tag_type)?;
+            let tag_cond = format!("({scrut}.tag == static_cast<{tag_ct}>({}))", cpp_i64_lit(var.tag));
+            if let Some(inner) = payload {
+                let access = format!("{scrut}.payload_{}", mangle_var(variant));
+                let inner_cond = emit_cpp_pat_cond(inner, &access, enums)?;
+                if inner_cond != "true" {
+                    return Some(format!("({tag_cond} && {inner_cond})"));
+                }
+            }
+            Some(tag_cond)
         }
     }
 }
@@ -769,7 +1258,10 @@ fn emit_cpp_pat_binds(
     match pat {
         Pattern::Wild | Pattern::Lit(_) => Some(()),
         Pattern::Bind(name) => {
-            out.push_str(&format!("{pad}const auto {} = {scrut};\n", mangle_var(name)));
+            out.push_str(&format!(
+                "{pad}[[maybe_unused]] const auto {} = {scrut};\n",
+                mangle_var(name)
+            ));
             Some(())
         }
         Pattern::Enum {
@@ -779,8 +1271,7 @@ fn emit_cpp_pat_binds(
         } => {
             if let Some(inner) = payload {
                 let decl = enums.get(enum_id.as_str())?;
-                let var = decl.variants.iter().find(|v| v.name == *variant)?;
-                let _ = var;
+                let _var = decl.variants.iter().find(|v| v.name == *variant)?;
                 let access = format!("{scrut}.payload_{}", mangle_var(variant));
                 emit_cpp_pat_binds(out, inner, &access, enums, indent)?;
             }
@@ -1244,6 +1735,7 @@ fn emit_fuzz_main(
     out: &mut String,
     node: &FnNode,
     fuzz_runs: u32,
+    structs: &BTreeMap<&str, &StructDecl>,
     enums: &BTreeMap<&str, &EnumDecl>,
 ) -> Option<()> {
     let fn_name = mangle_fn_id(&node.id);
@@ -1316,7 +1808,8 @@ fn emit_fuzz_main(
             }
             _ => {
                 let ct = cpp_type(&p.ty)?;
-                let gen_expr = fuzz_gen_expr(&p.ty, idx)?;
+                let pexpr = format!("{idx}u");
+                let gen_expr = fuzz_gen_expr(&p.ty, &pexpr, 0)?;
                 out.push_str(&format!("        {ct} {vname} = {gen_expr};\n"));
                 oracle_args.push(vname.clone());
             }
@@ -1325,7 +1818,7 @@ fn emit_fuzz_main(
     }
 
     for req in &node.requires {
-        let req_cpp = emit_cpp_expr(req, enums, "", "")?;
+        let req_cpp = emit_cpp_expr(req, structs, enums, "", "")?;
         out.push_str(&format!("        if (!({req_cpp})) continue;\n"));
     }
 
@@ -1347,7 +1840,7 @@ fn emit_fuzz_main(
         out.push_str(&format!("        {rt} __aion_out = {fn_name}({arg_list});\n"));
 
         for ens in &node.ensures {
-            let ens_cpp = emit_cpp_expr(ens, enums, &node.output.name, "__aion_out")?;
+            let ens_cpp = emit_cpp_expr(ens, structs, enums, &node.output.name, "__aion_out")?;
             out.push_str(&format!(
                 "        if (!({ens_cpp})) {{ std::fprintf(stderr, \"ensures failed at iter %u\\n\", iter); return 1; }}\n"
             ));
@@ -1355,11 +1848,7 @@ fn emit_fuzz_main(
 
         if has_oracle {
             out.push_str(&format!("        {rt} __aion_oracle = {oracle_name}({oracle_arg_list});\n"));
-            let cmp = match &node.output.ty {
-                Type::F32 => "eq_bits_f32(__aion_out, __aion_oracle)".to_owned(),
-                Type::F64 => "eq_bits_f64(__aion_out, __aion_oracle)".to_owned(),
-                _ => "std::memcmp(&__aion_out, &__aion_oracle, sizeof(__aion_out)) == 0".to_owned(),
-            };
+            let cmp = emit_cpp_val_eq(&node.output.ty, "__aion_out", "__aion_oracle", 0)?;
             out.push_str(&format!(
                 "        if (!({cmp})) {{ std::fprintf(stderr, \"oracle mismatch at iter %u\\n\", iter); return 1; }}\n"
             ));
@@ -1374,19 +1863,32 @@ fn emit_fuzz_main(
     Some(())
 }
 
-fn fuzz_gen_expr(ty: &Type, param_idx: usize) -> Option<String> {
+fn fuzz_gen_expr(ty: &Type, param_idx_expr: &str, depth: usize) -> Option<String> {
     let s = match ty {
-        Type::Bool => format!("(iter < edge_runs) ? ((iter + {param_idx}u) % 2u != 0u) : ((xorshift64(rng) & 1u) != 0u)"),
-        Type::U8 => format!("(iter < edge_runs) ? static_cast<std::uint8_t>(kIntSeeds[(iter + {param_idx}u) % kIntSeeds.size()]) : static_cast<std::uint8_t>(xorshift64(rng))"),
-        Type::U16 => format!("(iter < edge_runs) ? static_cast<std::uint16_t>(kIntSeeds[(iter + {param_idx}u) % kIntSeeds.size()]) : static_cast<std::uint16_t>(xorshift64(rng))"),
-        Type::U32 => format!("(iter < edge_runs) ? static_cast<std::uint32_t>(kIntSeeds[(iter + {param_idx}u) % kIntSeeds.size()]) : static_cast<std::uint32_t>(xorshift64(rng))"),
-        Type::U64 => format!("(iter < edge_runs) ? static_cast<std::uint64_t>(kIntSeeds[(iter + {param_idx}u) % kIntSeeds.size()]) : xorshift64(rng)"),
-        Type::I8 => format!("(iter < edge_runs) ? static_cast<std::int8_t>(kIntSeeds[(iter + {param_idx}u) % kIntSeeds.size()]) : static_cast<std::int8_t>(xorshift64(rng))"),
-        Type::I16 => format!("(iter < edge_runs) ? static_cast<std::int16_t>(kIntSeeds[(iter + {param_idx}u) % kIntSeeds.size()]) : static_cast<std::int16_t>(xorshift64(rng))"),
-        Type::I32 => format!("(iter < edge_runs) ? static_cast<std::int32_t>(kIntSeeds[(iter + {param_idx}u) % kIntSeeds.size()]) : static_cast<std::int32_t>(static_cast<std::uint32_t>(xorshift64(rng)))"),
-        Type::I64 => format!("(iter < edge_runs) ? static_cast<std::int64_t>(kIntSeeds[(iter + {param_idx}u) % kIntSeeds.size()]) : std::bit_cast<std::int64_t>(xorshift64(rng))"),
-        Type::F32 => format!("(iter < edge_runs) ? kF32Seeds[(iter + {param_idx}u) % kF32Seeds.size()] : std::bit_cast<float>(static_cast<std::uint32_t>(xorshift64(rng)))"),
-        Type::F64 => format!("(iter < edge_runs) ? kF64Seeds[(iter + {param_idx}u) % kF64Seeds.size()] : std::bit_cast<double>(xorshift64(rng))"),
+        Type::Bool => format!("(iter < edge_runs) ? ((iter + {param_idx_expr}) % 2u != 0u) : ((xorshift64(rng) & 1u) != 0u)"),
+        Type::U8 => format!("(iter < edge_runs) ? static_cast<std::uint8_t>(kIntSeeds[(iter + {param_idx_expr}) % kIntSeeds.size()]) : static_cast<std::uint8_t>(xorshift64(rng))"),
+        Type::U16 => format!("(iter < edge_runs) ? static_cast<std::uint16_t>(kIntSeeds[(iter + {param_idx_expr}) % kIntSeeds.size()]) : static_cast<std::uint16_t>(xorshift64(rng))"),
+        Type::U32 => format!("(iter < edge_runs) ? static_cast<std::uint32_t>(kIntSeeds[(iter + {param_idx_expr}) % kIntSeeds.size()]) : static_cast<std::uint32_t>(xorshift64(rng))"),
+        Type::U64 => format!("(iter < edge_runs) ? static_cast<std::uint64_t>(kIntSeeds[(iter + {param_idx_expr}) % kIntSeeds.size()]) : xorshift64(rng)"),
+        Type::I8 => format!("(iter < edge_runs) ? static_cast<std::int8_t>(kIntSeeds[(iter + {param_idx_expr}) % kIntSeeds.size()]) : static_cast<std::int8_t>(xorshift64(rng))"),
+        Type::I16 => format!("(iter < edge_runs) ? static_cast<std::int16_t>(kIntSeeds[(iter + {param_idx_expr}) % kIntSeeds.size()]) : static_cast<std::int16_t>(xorshift64(rng))"),
+        Type::I32 => format!("(iter < edge_runs) ? static_cast<std::int32_t>(kIntSeeds[(iter + {param_idx_expr}) % kIntSeeds.size()]) : static_cast<std::int32_t>(static_cast<std::uint32_t>(xorshift64(rng)))"),
+        Type::I64 => format!("(iter < edge_runs) ? static_cast<std::int64_t>(kIntSeeds[(iter + {param_idx_expr}) % kIntSeeds.size()]) : std::bit_cast<std::int64_t>(xorshift64(rng))"),
+        Type::F32 => format!("(iter < edge_runs) ? kF32Seeds[(iter + {param_idx_expr}) % kF32Seeds.size()] : std::bit_cast<float>(static_cast<std::uint32_t>(xorshift64(rng)))"),
+        Type::F64 => format!("(iter < edge_runs) ? kF64Seeds[(iter + {param_idx_expr}) % kF64Seeds.size()] : std::bit_cast<double>(xorshift64(rng))"),
+        Type::Named(id) => format!(
+            "aion_gen_{}(iter, {param_idx_expr}, edge_runs, rng)",
+            mangle_type_name(id)
+        ),
+        Type::Array { elem, len } => {
+            let ct = cpp_type(ty)?;
+            let idx = format!("__ai_{depth}");
+            let sub_pexpr = format!("({param_idx_expr} + static_cast<std::uint32_t>({idx}))");
+            let elem_gen = fuzz_gen_expr(elem, &sub_pexpr, depth + 1)?;
+            format!(
+                "([&]() {{ {ct} __arr{{}}; for (std::size_t {idx} = 0; {idx} < {len}; ++{idx}) {{ __arr[{idx}] = {elem_gen}; }} return __arr; }}())"
+            )
+        }
         _ => return None,
     };
     Some(s)
