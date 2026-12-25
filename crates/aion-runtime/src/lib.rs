@@ -17,6 +17,159 @@ pub enum AionPath {
     CudaSm120,
 }
 
+/// Cache hierarchy and CCD/L3 domain topology discovered from sysfs.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CacheTopology {
+    pub physical_cores: u32,
+    pub l3_cache_domains: u32,
+    pub l1d_bytes: u64,
+    pub l2_bytes: u64,
+    pub l3_bytes: u64,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_cache_size_bytes(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let s = s
+        .strip_suffix('B')
+        .or_else(|| s.strip_suffix('b'))
+        .unwrap_or(s);
+    let (num_str, mult): (&str, u64) = match s.as_bytes().last().copied() {
+        Some(b'K' | b'k') => (&s[..s.len() - 1], 1024),
+        Some(b'M' | b'm') => (&s[..s.len() - 1], 1024 * 1024),
+        Some(b'G' | b'g') => (&s[..s.len() - 1], 1024 * 1024 * 1024),
+        _ => (s, 1),
+    };
+    let num = num_str.trim().parse::<u64>().ok()?;
+    num.checked_mul(mult)
+}
+
+#[cfg(target_os = "linux")]
+fn read_sysfs_trimmed(path: &std::path::Path) -> Option<String> {
+    std::fs::read_to_string(path).ok().map(|s| s.trim().to_owned())
+}
+
+#[cfg(target_os = "linux")]
+fn parse_indexed_dir_name(name: &str, prefix: &str) -> Option<u32> {
+    let rest = name.strip_prefix(prefix)?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse::<u32>().ok()
+}
+
+#[cfg(target_os = "linux")]
+fn probe_cache_topology_sysfs(cpu_root: &std::path::Path) -> CacheTopology {
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::path::PathBuf;
+
+    let Ok(entries) = fs::read_dir(cpu_root) else {
+        return CacheTopology::default();
+    };
+    let mut cpus: Vec<(u32, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let idx = parse_indexed_dir_name(name.to_str()?, "cpu")?;
+            Some((idx, entry.path()))
+        })
+        .collect();
+    cpus.sort_unstable_by_key(|(idx, _)| *idx);
+
+    let mut physical_cores_set: BTreeSet<(u32, u32)> = BTreeSet::new();
+    let mut l3_domains_set: BTreeSet<String> = BTreeSet::new();
+    let mut l1d_bytes = 0u64;
+    let mut l2_bytes = 0u64;
+    let mut l3_bytes = 0u64;
+
+    for (_, cpu_path) in &cpus {
+        let topo_dir = cpu_path.join("topology");
+        if let Some(core_id) =
+            read_sysfs_trimmed(&topo_dir.join("core_id")).and_then(|s| s.parse::<u32>().ok())
+        {
+            let pkg_id = read_sysfs_trimmed(&topo_dir.join("physical_package_id"))
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0);
+            physical_cores_set.insert((pkg_id, core_id));
+        }
+
+        let cache_dir = cpu_path.join("cache");
+        let Ok(cache_entries) = fs::read_dir(&cache_dir) else {
+            continue;
+        };
+        let mut index_paths: Vec<(u32, PathBuf)> = cache_entries
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                let idx = parse_indexed_dir_name(name.to_str()?, "index")?;
+                Some((idx, entry.path()))
+            })
+            .collect();
+        index_paths.sort_unstable_by_key(|(idx, _)| *idx);
+
+        for (_, idx_path) in index_paths {
+            let Some(level) =
+                read_sysfs_trimmed(&idx_path.join("level")).and_then(|s| s.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let Some(cache_type) = read_sysfs_trimmed(&idx_path.join("type")) else {
+                continue;
+            };
+            let is_data_or_unified = cache_type == "Data" || cache_type == "Unified";
+            let size_bytes = read_sysfs_trimmed(&idx_path.join("size"))
+                .and_then(|s| parse_cache_size_bytes(&s))
+                .unwrap_or(0);
+
+            match level {
+                1 if cache_type == "Data" && l1d_bytes == 0 && size_bytes > 0 => {
+                    l1d_bytes = size_bytes;
+                }
+                2 if is_data_or_unified && l2_bytes == 0 && size_bytes > 0 => {
+                    l2_bytes = size_bytes;
+                }
+                3 if is_data_or_unified => {
+                    if l3_bytes == 0 && size_bytes > 0 {
+                        l3_bytes = size_bytes;
+                    }
+                    if let Some(shared) = read_sysfs_trimmed(&idx_path.join("shared_cpu_list")) {
+                        if !shared.is_empty() {
+                            l3_domains_set.insert(shared);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    CacheTopology {
+        physical_cores: u32::try_from(physical_cores_set.len()).unwrap_or(u32::MAX),
+        l3_cache_domains: u32::try_from(l3_domains_set.len()).unwrap_or(u32::MAX),
+        l1d_bytes,
+        l2_bytes,
+        l3_bytes,
+    }
+}
+
+/// Probe host physical core count, unique L3 cache domains, and cache sizes from sysfs.
+///
+/// Returns [`CacheTopology::default()`] on non-Linux hosts or when sysfs is unreadable.
+pub fn probe_cache_topology() -> CacheTopology {
+    #[cfg(target_os = "linux")]
+    {
+        probe_cache_topology_sysfs(std::path::Path::new("/sys/devices/system/cpu"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        CacheTopology::default()
+    }
+}
+
 /// Hardware capability snapshot captured by the startup silicon probe.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SiliconProfile {
@@ -33,6 +186,7 @@ pub struct SiliconProfile {
     pub has_cuda_device: bool,
     pub selected_cpu_path: AionPath,
     pub preferred_accel_path: Option<AionPath>,
+    pub topology: CacheTopology,
     pub hw_sig: String,
     pub probe_us: u64,
 }
@@ -96,8 +250,11 @@ pub fn probe_silicon() -> SiliconProfile {
         None
     };
 
+    let topology = probe_cache_topology();
+
     let sig_input = format!(
-        "aion-hw-v1:{logical_cores}:{has_avx2}:{has_fma}:{has_bmi2}:{has_avx512f}:{has_avx512bw}:{has_avx512dq}:{has_avx512vl}:{has_avx512vnni}:{has_avx512bf16}:{has_cuda_device}"
+        "aion-hw-v1:{logical_cores}:{has_avx2}:{has_fma}:{has_bmi2}:{has_avx512f}:{has_avx512bw}:{has_avx512dq}:{has_avx512vl}:{has_avx512vnni}:{has_avx512bf16}:{has_cuda_device}:{}:{}",
+        topology.l3_cache_domains, topology.l3_bytes
     );
     let hw_sig = blake3::hash(sig_input.as_bytes()).to_hex().to_string();
     let probe_us = t0.elapsed().as_micros() as u64;
@@ -116,6 +273,7 @@ pub fn probe_silicon() -> SiliconProfile {
         has_cuda_device,
         selected_cpu_path,
         preferred_accel_path,
+        topology,
         hw_sig,
         probe_us,
     }
@@ -164,6 +322,16 @@ pub fn flight_recorder_h_source() -> &'static str {
 /// Embedded C17 source for the 8-byte lock-free flight recorder ring buffer.
 pub fn flight_recorder_c_source() -> &'static str {
     include_str!("../c/aion_flight_recorder.c")
+}
+
+/// Embedded C17 header for the dynamic `libhwloc.so.15` cache/CCD topology probe.
+pub fn hwloc_probe_h_source() -> &'static str {
+    include_str!("../c/aion_hwloc_probe.h")
+}
+
+/// Embedded C17 source for the dynamic `libhwloc.so.15` cache/CCD topology probe.
+pub fn hwloc_probe_c_source() -> &'static str {
+    include_str!("../c/aion_hwloc_probe.c")
 }
 
 /// Fixed 8-byte execution telemetry record stored in the flight-recorder ring buffer.
@@ -502,5 +670,50 @@ mod tests {
         assert_eq!(p1.hw_sig.len(), 64);
         assert_eq!(p1.hw_sig, p2.hw_sig);
         assert_eq!(p1.selected_cpu_path, p2.selected_cpu_path);
+        assert_eq!(p1.topology, p2.topology);
+    }
+
+    #[test]
+    fn cache_topology_and_hwloc_sources_are_valid() {
+        assert_eq!(parse_cache_size_bytes("32K"), Some(32 * 1024));
+        assert_eq!(parse_cache_size_bytes("32k\n"), Some(32 * 1024));
+        assert_eq!(parse_cache_size_bytes("64KB"), Some(64 * 1024));
+        assert_eq!(parse_cache_size_bytes("1M"), Some(1024 * 1024));
+        assert_eq!(parse_cache_size_bytes("32768K"), Some(32 * 1024 * 1024));
+        assert_eq!(parse_cache_size_bytes("2G"), Some(2 * 1024 * 1024 * 1024));
+        assert_eq!(parse_cache_size_bytes("4096"), Some(4096));
+        assert_eq!(parse_cache_size_bytes("4096B"), Some(4096));
+        assert_eq!(parse_cache_size_bytes(""), None);
+        assert_eq!(parse_cache_size_bytes("K"), None);
+        assert_eq!(parse_cache_size_bytes("B"), None);
+        assert_eq!(parse_cache_size_bytes("16T"), None);
+        assert_eq!(parse_cache_size_bytes("999999999999999999G"), None);
+
+        let t1 = probe_cache_topology();
+        let t2 = probe_cache_topology();
+        assert_eq!(t1, t2);
+        if cfg!(target_os = "linux") {
+            assert!(t1.physical_cores >= 1);
+            if t1.l3_cache_domains > 0 {
+                assert!(t1.l3_bytes > 0);
+            }
+        }
+
+        let hh = hwloc_probe_h_source();
+        let hc = hwloc_probe_c_source();
+        assert!(hh.starts_with("// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception"));
+        assert!(hc.starts_with("// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception"));
+        assert!(hh.contains("AionCacheTopology"));
+        assert!(hh.contains("aion_probe_hwloc_topology"));
+        assert!(hh.contains("extern \"C\""));
+        assert!(hc.contains("aion_probe_hwloc_topology"));
+        assert!(hc.contains("dlopen"));
+        assert!(hc.contains("libhwloc.so.15"));
+        assert!(hc.contains("hwloc_topology_init"));
+        assert!(hc.contains("hwloc_topology_load"));
+        assert!(hc.contains("hwloc_topology_destroy"));
+        assert!(hc.contains("hwloc_get_type_depth"));
+        assert!(hc.contains("hwloc_get_nbobjs_by_depth"));
+        assert!(hc.contains("dlclose"));
     }
 }
