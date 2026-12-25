@@ -36,6 +36,7 @@ struct CppCtx<'a> {
     tmp_counter: usize,
     div_u_vars: BTreeMap<String, u64>,
     proved_mul_vars: BTreeMap<String, u64>,
+    mut_vars: BTreeMap<String, bool>,
     in_contract: bool,
     current_fn_fp: &'a str,
 }
@@ -109,6 +110,7 @@ impl<'a> CppCtx<'a> {
             tmp_counter: 0,
             div_u_vars: BTreeMap::new(),
             proved_mul_vars: BTreeMap::new(),
+            mut_vars: BTreeMap::new(),
             in_contract: false,
             current_fn_fp: "",
         }
@@ -1127,6 +1129,7 @@ fn emit_fn_node<'a>(
         let tier = ctx.opts.tier_for(&f.id);
         ctx.div_u_vars.clear();
         ctx.proved_mul_vars.clear();
+        ctx.mut_vars.clear();
         let sig = format_fn_signature(f);
         let is_unit = f.output.ty == Type::Unit;
         let has_loop = contains_loop(&f.body);
@@ -1262,6 +1265,7 @@ fn emit_stmt(
             body,
         } => {
             let val_cpp = emit_expr(ctx, fn_id, tier, val, env)?;
+            let mut prev_mut = None;
             if *ty == Type::Unit {
                 if !matches!(val.as_ref(), Expr::Unit) {
                     let _ = writeln!(out, "{pad}static_cast<void>({val_cpp});");
@@ -1281,6 +1285,7 @@ fn emit_stmt(
                 } else {
                     ctx.div_u_vars.remove(name);
                 }
+                prev_mut = Some(ctx.mut_vars.insert(name.clone(), *is_mut));
                 env.push((name.clone(), ty.clone()));
             }
             if !matches!(body.as_ref(), Expr::Unit) {
@@ -1288,6 +1293,11 @@ fn emit_stmt(
             }
             if *ty != Type::Unit {
                 env.pop();
+                if let Some(Some(old_mut)) = prev_mut {
+                    ctx.mut_vars.insert(name.clone(), old_mut);
+                } else {
+                    ctx.mut_vars.remove(name);
+                }
             }
             Ok(())
         }
@@ -2044,6 +2054,10 @@ fn is_f32_slice_or_mut(ty: &Type) -> bool {
     matches!(ty, Type::Slice { elem } | Type::SliceMut { elem } if elem.as_ref() == &Type::F32)
 }
 
+fn is_f32_slice_mut(ty: &Type) -> bool {
+    matches!(ty, Type::SliceMut { elem } if elem.as_ref() == &Type::F32)
+}
+
 fn match_f32_index_get<'a>(expr: &'a Expr, var: &str) -> Option<&'a str> {
     let Expr::IndexGet {
         base,
@@ -2367,6 +2381,287 @@ fn emit_f32_dot_product_loop(
     Ok(())
 }
 
+struct ElementwiseF32Loop<'a> {
+    dst_name: &'a str,
+    rhs: &'a Expr,
+    slices: Vec<&'a str>,
+}
+
+fn validate_elementwise_f32_expr<'a>(
+    expr: &'a Expr,
+    var: &str,
+    dst_name: &str,
+    env: &[(String, Type)],
+    mut_vars: &BTreeMap<String, bool>,
+    slices: &mut Vec<&'a str>,
+) -> bool {
+    match expr {
+        Expr::Lit(ScalarLit::F32Bits(_)) => true,
+        Expr::Ref(name) => {
+            if name == var || name == dst_name {
+                return false;
+            }
+            if mut_vars.get(name.as_str()).copied().unwrap_or(false) {
+                return false;
+            }
+            env.iter()
+                .rev()
+                .find(|(n, _)| n == name)
+                .is_some_and(|(_, t)| *t == Type::F32)
+        }
+        Expr::IndexGet { .. } => {
+            let Some(slice_name) = match_f32_index_get(expr, var) else {
+                return false;
+            };
+            if slice_name == var {
+                return false;
+            }
+            let Some((_, s_ty)) = env.iter().rev().find(|(n, _)| n == slice_name) else {
+                return false;
+            };
+            if !is_f32_slice_or_mut(s_ty) {
+                return false;
+            }
+            if !slices.contains(&slice_name) {
+                slices.push(slice_name);
+            }
+            true
+        }
+        Expr::ScalarAlu {
+            op,
+            ty,
+            args,
+            overflow,
+            ..
+        } => {
+            if *ty != Type::F32 || overflow.is_some() {
+                return false;
+            }
+            let expected_arity = match op.as_str() {
+                "add" | "sub" | "mul" | "div" | "min" | "max" => 2,
+                "fma" => 3,
+                "abs" | "sqrt" | "neg" => 1,
+                _ => return false,
+            };
+            if args.len() != expected_arity {
+                return false;
+            }
+            args.iter()
+                .all(|a| validate_elementwise_f32_expr(a, var, dst_name, env, mut_vars, slices))
+        }
+        _ => false,
+    }
+}
+
+fn match_elementwise_f32_loop<'a>(
+    var: &str,
+    ty: &Type,
+    step: Option<&Expr>,
+    body: &'a Expr,
+    env: &[(String, Type)],
+    mut_vars: &BTreeMap<String, bool>,
+) -> Option<ElementwiseF32Loop<'a>> {
+    if !is_unsigned_int_type(ty) {
+        return None;
+    }
+    if let Some(step_expr) = step {
+        if uint_const_val(step_expr) != Some(1) {
+            return None;
+        }
+    }
+    let Expr::SetMut {
+        target: dst_name,
+        field: None,
+        index: Some(dst_idx),
+        val: rhs,
+        body: set_body,
+    } = unwrap_single_seq(body)
+    else {
+        return None;
+    };
+    if !matches!(unwrap_single_seq(set_body), Expr::Unit) {
+        return None;
+    }
+    if dst_name == var {
+        return None;
+    }
+    if !matches!(dst_idx.as_ref(), Expr::Ref(idx_var) if idx_var == var) {
+        return None;
+    }
+    let dst_ty = env
+        .iter()
+        .rev()
+        .find(|(n, _)| n == dst_name)
+        .map(|(_, t)| t)?;
+    if !is_f32_slice_mut(dst_ty) {
+        return None;
+    }
+    let mut slices = vec![dst_name.as_str()];
+    if !validate_elementwise_f32_expr(
+        rhs.as_ref(),
+        var,
+        dst_name.as_str(),
+        env,
+        mut_vars,
+        &mut slices,
+    ) {
+        return None;
+    }
+    Some(ElementwiseF32Loop {
+        dst_name: dst_name.as_str(),
+        rhs: rhs.as_ref(),
+        slices,
+    })
+}
+
+fn emit_elementwise_f32_expr(
+    expr: &Expr,
+    fn_id: &str,
+    var: &str,
+    idx_var: &str,
+) -> Result<String, AionDiagnostic> {
+    match expr {
+        Expr::Lit(ScalarLit::F32Bits(bits)) => Ok(emit_scalar_lit(&ScalarLit::F32Bits(*bits))),
+        Expr::Ref(name) => Ok(mangle_var(name)),
+        Expr::IndexGet { .. } => {
+            if let Some(slice_name) = match_f32_index_get(expr, var) {
+                Ok(format!("{}.ptr[{idx_var}]", mangle_var(slice_name)))
+            } else {
+                Err(codegen_diag(
+                    "E_CODEGEN_INTERNAL",
+                    fn_id,
+                    "expected validated f32 slice load",
+                ))
+            }
+        }
+        Expr::ScalarAlu { op, args, .. } => match (op.as_str(), args.as_slice()) {
+            ("add", [a, b]) => Ok(format!(
+                "(({}) + ({}))",
+                emit_elementwise_f32_expr(a, fn_id, var, idx_var)?,
+                emit_elementwise_f32_expr(b, fn_id, var, idx_var)?
+            )),
+            ("sub", [a, b]) => Ok(format!(
+                "(({}) - ({}))",
+                emit_elementwise_f32_expr(a, fn_id, var, idx_var)?,
+                emit_elementwise_f32_expr(b, fn_id, var, idx_var)?
+            )),
+            ("mul", [a, b]) => Ok(format!(
+                "(({}) * ({}))",
+                emit_elementwise_f32_expr(a, fn_id, var, idx_var)?,
+                emit_elementwise_f32_expr(b, fn_id, var, idx_var)?
+            )),
+            ("div", [a, b]) => Ok(format!(
+                "(({}) / ({}))",
+                emit_elementwise_f32_expr(a, fn_id, var, idx_var)?,
+                emit_elementwise_f32_expr(b, fn_id, var, idx_var)?
+            )),
+            ("min", [a, b]) => Ok(format!(
+                "std::fmin({}, {})",
+                emit_elementwise_f32_expr(a, fn_id, var, idx_var)?,
+                emit_elementwise_f32_expr(b, fn_id, var, idx_var)?
+            )),
+            ("max", [a, b]) => Ok(format!(
+                "std::fmax({}, {})",
+                emit_elementwise_f32_expr(a, fn_id, var, idx_var)?,
+                emit_elementwise_f32_expr(b, fn_id, var, idx_var)?
+            )),
+            ("fma", [a, b, c]) => Ok(format!(
+                "std::fma({}, {}, {})",
+                emit_elementwise_f32_expr(a, fn_id, var, idx_var)?,
+                emit_elementwise_f32_expr(b, fn_id, var, idx_var)?,
+                emit_elementwise_f32_expr(c, fn_id, var, idx_var)?
+            )),
+            ("abs", [a]) => Ok(format!(
+                "std::fabs({})",
+                emit_elementwise_f32_expr(a, fn_id, var, idx_var)?
+            )),
+            ("sqrt", [a]) => Ok(format!(
+                "std::sqrt({})",
+                emit_elementwise_f32_expr(a, fn_id, var, idx_var)?
+            )),
+            ("neg", [a]) => Ok(format!(
+                "(-({}))",
+                emit_elementwise_f32_expr(a, fn_id, var, idx_var)?
+            )),
+            _ => Err(codegen_diag(
+                "E_CODEGEN_INTERNAL",
+                fn_id,
+                "expected validated elementwise f32 op",
+            )),
+        },
+        _ => Err(codegen_diag(
+            "E_CODEGEN_INTERNAL",
+            fn_id,
+            "expected validated elementwise f32 expr",
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_elementwise_f32_loop(
+    ctx: &mut CppCtx<'_>,
+    out: &mut String,
+    fn_id: &str,
+    tier: CodegenTier,
+    var: &str,
+    ty: &Type,
+    start: &Expr,
+    end: &Expr,
+    matched: &ElementwiseF32Loop<'_>,
+    indent: usize,
+    env: &[(String, Type)],
+) -> Result<(), AionDiagnostic> {
+    ctx.needs_helpers = true;
+    let pad = "    ".repeat(indent);
+    let inner_pad = "    ".repeat(indent + 1);
+    let body_pad = "    ".repeat(indent + 2);
+    let loop_pad = "    ".repeat(indent + 3);
+    let ty_cpp = cpp_type(ty);
+    let dst_cpp = mangle_var(matched.dst_name);
+    let start_cpp = emit_expr(ctx, fn_id, tier, start, env)?;
+    let end_cpp = emit_expr(ctx, fn_id, tier, end, env)?;
+
+    let cid = ctx.tmp_counter;
+    ctx.tmp_counter += 1;
+    let st_v = format!("__aion_ew_st_{cid}");
+    let en_v = format!("__aion_ew_en_{cid}");
+    let en_sz_v = format!("__aion_ew_en_sz_{cid}");
+    let i_v = format!("__aion_ew_i_{cid}");
+    let rhs_cpp = emit_elementwise_f32_expr(matched.rhs, fn_id, var, &i_v)?;
+
+    let checks = matched
+        .slices
+        .iter()
+        .map(|s| {
+            let s_cpp = mangle_var(s);
+            format!("{s_cpp}.ptr == nullptr || {en_sz_v} > {s_cpp}.len")
+        })
+        .collect::<Vec<_>>()
+        .join(" || ");
+
+    let _ = writeln!(out, "{pad}{{");
+    let _ = writeln!(out, "{inner_pad}const {ty_cpp} {st_v} = {start_cpp};");
+    let _ = writeln!(out, "{inner_pad}const {ty_cpp} {en_v} = {end_cpp};");
+    let _ = writeln!(out, "{inner_pad}if ({st_v} < {en_v}) {{");
+    let _ = writeln!(
+        out,
+        "{body_pad}const std::size_t {en_sz_v} = static_cast<std::size_t>({en_v});"
+    );
+    let _ = writeln!(out, "{body_pad}if ({checks}) {{ __builtin_trap(); }}");
+    let _ = writeln!(out, "#if defined(__clang__)");
+    let _ = writeln!(out, "{body_pad}#pragma clang loop vectorize(enable)");
+    let _ = writeln!(out, "#endif");
+    let _ = writeln!(
+        out,
+        "{body_pad}for (std::size_t {i_v} = static_cast<std::size_t>({st_v}); {i_v} < {en_sz_v}; ++{i_v}) {{"
+    );
+    let _ = writeln!(out, "{loop_pad}{dst_cpp}.ptr[{i_v}] = {rhs_cpp};");
+    let _ = writeln!(out, "{body_pad}}}");
+    let _ = writeln!(out, "{inner_pad}}}");
+    let _ = writeln!(out, "{pad}}}");
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_for_range_stmt(
     ctx: &mut CppCtx<'_>,
@@ -2396,6 +2691,11 @@ fn emit_for_range_stmt(
                 ctx, out, fn_id, tier, ty, start, end, &dot_loop, indent, env,
             );
         }
+    }
+    if let Some(ew_loop) = match_elementwise_f32_loop(var, ty, step, body, env, &ctx.mut_vars) {
+        return emit_elementwise_f32_loop(
+            ctx, out, fn_id, tier, var, ty, start, end, &ew_loop, indent, env,
+        );
     }
     let pad = "    ".repeat(indent);
     let ty_cpp = cpp_type(ty);
@@ -4439,5 +4739,327 @@ mod tests {
         assert!(!cpp_t2_reassoc.contains("aion_rt::vreduce_add"));
         assert!(!cpp_t2_reassoc.contains("aion_rt::vfma"));
         assert!(!cpp_t2_reassoc.contains("aion_rt::vload<false, 16>"));
+    }
+
+    #[test]
+    fn auto_vectorizes_strict_elementwise_f32_loop() {
+        let f32_slice = Type::Slice {
+            elem: Box::new(Type::F32),
+        };
+        let f32_slice_mut = Type::SliceMut {
+            elem: Box::new(Type::F32),
+        };
+        let alu_f32 = |op: &str, args: Vec<Expr>| Expr::ScalarAlu {
+            op: op.to_owned(),
+            ty: Type::F32,
+            args,
+            overflow: None,
+            rounding: None,
+        };
+        let idx_f32 = |slice: &str, idx: Expr| Expr::IndexGet {
+            base: Box::new(Expr::Ref(slice.to_owned())),
+            index: Box::new(idx),
+            elem_type: Type::F32,
+        };
+
+        // 1. Pure scalar saxpy under @fp(strict): set out[i] = add(mul(a, x[i]), y[i]);
+        let saxpy = test_fn(
+            "ew.saxpy",
+            vec![
+                Param {
+                    name: "out".to_owned(),
+                    ty: f32_slice_mut.clone(),
+                },
+                Param {
+                    name: "x".to_owned(),
+                    ty: f32_slice.clone(),
+                },
+                Param {
+                    name: "y".to_owned(),
+                    ty: f32_slice.clone(),
+                },
+                Param {
+                    name: "a".to_owned(),
+                    ty: Type::F32,
+                },
+                Param {
+                    name: "n".to_owned(),
+                    ty: Type::U32,
+                },
+            ],
+            Type::Unit,
+            Expr::ForRange {
+                var: "i".to_owned(),
+                ty: Type::U32,
+                start: Box::new(Expr::Lit(ScalarLit::U32(0))),
+                end: Box::new(Expr::Ref("n".to_owned())),
+                step: None,
+                unroll: None,
+                invariant: None,
+                decreases: None,
+                body: Box::new(Expr::SetMut {
+                    target: "out".to_owned(),
+                    field: None,
+                    index: Some(Box::new(Expr::Ref("i".to_owned()))),
+                    val: Box::new(alu_f32(
+                        "add",
+                        vec![
+                            alu_f32(
+                                "mul",
+                                vec![Expr::Ref("a".to_owned()), idx_f32("x", Expr::Ref("i".to_owned()))],
+                            ),
+                            idx_f32("y", Expr::Ref("i".to_owned())),
+                        ],
+                    )),
+                    body: Box::new(Expr::Unit),
+                }),
+            },
+        );
+
+        // 2. In-place clamp_scale under @fp(strict): set x[i] = mul(min(max(x[i], lo), hi), scale);
+        let clamp_scale = test_fn(
+            "ew.clamp_scale",
+            vec![
+                Param {
+                    name: "x".to_owned(),
+                    ty: f32_slice_mut.clone(),
+                },
+                Param {
+                    name: "lo".to_owned(),
+                    ty: Type::F32,
+                },
+                Param {
+                    name: "hi".to_owned(),
+                    ty: Type::F32,
+                },
+                Param {
+                    name: "scale".to_owned(),
+                    ty: Type::F32,
+                },
+                Param {
+                    name: "n".to_owned(),
+                    ty: Type::U32,
+                },
+            ],
+            Type::Unit,
+            Expr::ForRange {
+                var: "i".to_owned(),
+                ty: Type::U32,
+                start: Box::new(Expr::Lit(ScalarLit::U32(0))),
+                end: Box::new(Expr::Ref("n".to_owned())),
+                step: Some(Box::new(Expr::Lit(ScalarLit::U32(1)))),
+                unroll: None,
+                invariant: None,
+                decreases: None,
+                body: Box::new(Expr::SetMut {
+                    target: "x".to_owned(),
+                    field: None,
+                    index: Some(Box::new(Expr::Ref("i".to_owned()))),
+                    val: Box::new(alu_f32(
+                        "mul",
+                        vec![
+                            alu_f32(
+                                "min",
+                                vec![
+                                    alu_f32(
+                                        "max",
+                                        vec![
+                                            idx_f32("x", Expr::Ref("i".to_owned())),
+                                            Expr::Ref("lo".to_owned()),
+                                        ],
+                                    ),
+                                    Expr::Ref("hi".to_owned()),
+                                ],
+                            ),
+                            Expr::Ref("scale".to_owned()),
+                        ],
+                    )),
+                    body: Box::new(Expr::Unit),
+                }),
+            },
+        );
+
+        // 3. Remaining pure elementwise ops: fma, sqrt, abs, neg, div, sub, FloatLit (F32Bits).
+        let ops_mix = test_fn(
+            "ew.ops_mix",
+            vec![
+                Param {
+                    name: "dst".to_owned(),
+                    ty: f32_slice_mut.clone(),
+                },
+                Param {
+                    name: "src".to_owned(),
+                    ty: f32_slice.clone(),
+                },
+                Param {
+                    name: "n".to_owned(),
+                    ty: Type::U32,
+                },
+            ],
+            Type::Unit,
+            Expr::ForRange {
+                var: "i".to_owned(),
+                ty: Type::U32,
+                start: Box::new(Expr::Lit(ScalarLit::U32(0))),
+                end: Box::new(Expr::Ref("n".to_owned())),
+                step: None,
+                unroll: None,
+                invariant: None,
+                decreases: None,
+                body: Box::new(Expr::SetMut {
+                    target: "dst".to_owned(),
+                    field: None,
+                    index: Some(Box::new(Expr::Ref("i".to_owned()))),
+                    val: Box::new(alu_f32(
+                        "fma",
+                        vec![
+                            alu_f32("sqrt", vec![alu_f32("abs", vec![idx_f32("src", Expr::Ref("i".to_owned()))])]),
+                            alu_f32(
+                                "neg",
+                                vec![alu_f32(
+                                    "div",
+                                    vec![
+                                        idx_f32("src", Expr::Ref("i".to_owned())),
+                                        Expr::Lit(ScalarLit::F32Bits(2.0f32.to_bits())),
+                                    ],
+                                )],
+                            ),
+                            alu_f32(
+                                "sub",
+                                vec![
+                                    idx_f32("src", Expr::Ref("i".to_owned())),
+                                    Expr::Lit(ScalarLit::F32Bits(1.0f32.to_bits())),
+                                ],
+                            ),
+                        ],
+                    )),
+                    body: Box::new(Expr::Unit),
+                }),
+            },
+        );
+
+        // 4. Non-elementwise index (x[i + 1]) must fall back to normal scalar emission.
+        let non_elem_idx = test_fn(
+            "ew.non_elem_idx",
+            vec![
+                Param {
+                    name: "out".to_owned(),
+                    ty: f32_slice_mut.clone(),
+                },
+                Param {
+                    name: "x".to_owned(),
+                    ty: f32_slice.clone(),
+                },
+                Param {
+                    name: "n".to_owned(),
+                    ty: Type::U32,
+                },
+            ],
+            Type::Unit,
+            Expr::ForRange {
+                var: "i".to_owned(),
+                ty: Type::U32,
+                start: Box::new(Expr::Lit(ScalarLit::U32(0))),
+                end: Box::new(Expr::Ref("n".to_owned())),
+                step: None,
+                unroll: None,
+                invariant: None,
+                decreases: None,
+                body: Box::new(Expr::SetMut {
+                    target: "out".to_owned(),
+                    field: None,
+                    index: Some(Box::new(Expr::Ref("i".to_owned()))),
+                    val: Box::new(idx_f32(
+                        "x",
+                        Expr::ScalarAlu {
+                            op: "add".to_owned(),
+                            ty: Type::U32,
+                            args: vec![Expr::Ref("i".to_owned()), Expr::Lit(ScalarLit::U32(1))],
+                            overflow: Some("trap".to_owned()),
+                            rounding: None,
+                        },
+                    )),
+                    body: Box::new(Expr::Unit),
+                }),
+            },
+        );
+
+        // 5. Mutable f32 scalar reference must fall back to normal scalar emission.
+        let mut_scalar_skip = test_fn(
+            "ew.mut_scalar_skip",
+            vec![
+                Param {
+                    name: "out".to_owned(),
+                    ty: f32_slice_mut,
+                },
+                Param {
+                    name: "x".to_owned(),
+                    ty: f32_slice,
+                },
+                Param {
+                    name: "n".to_owned(),
+                    ty: Type::U32,
+                },
+            ],
+            Type::Unit,
+            Expr::Let {
+                name: "k".to_owned(),
+                is_mut: true,
+                ty: Type::F32,
+                val: Box::new(Expr::Lit(ScalarLit::F32Bits(2.0f32.to_bits()))),
+                body: Box::new(Expr::ForRange {
+                    var: "i".to_owned(),
+                    ty: Type::U32,
+                    start: Box::new(Expr::Lit(ScalarLit::U32(0))),
+                    end: Box::new(Expr::Ref("n".to_owned())),
+                    step: None,
+                    unroll: None,
+                    invariant: None,
+                    decreases: None,
+                    body: Box::new(Expr::SetMut {
+                        target: "out".to_owned(),
+                        field: None,
+                        index: Some(Box::new(Expr::Ref("i".to_owned()))),
+                        val: Box::new(alu_f32(
+                            "mul",
+                            vec![Expr::Ref("k".to_owned()), idx_f32("x", Expr::Ref("i".to_owned()))],
+                        )),
+                        body: Box::new(Expr::Unit),
+                    }),
+                }),
+            },
+        );
+
+        let nodes = vec![saxpy, clamp_scale, ops_mix, non_elem_idx, mut_scalar_skip];
+        for tier in [CodegenTier::Tier1SmtProved, CodegenTier::Tier2FuzzSanitized] {
+            let cpp = emit_cpp23_with_options(
+                &nodes,
+                "ew.aion",
+                &CodegenOptions {
+                    default_tier: tier,
+                    ..CodegenOptions::default()
+                },
+            )
+            .expect("emit succeeds");
+            assert_eq!(cpp.matches("#pragma clang loop vectorize(enable)").count(), 3);
+            assert!(cpp.contains(
+                "if (out.ptr == nullptr || __aion_ew_en_sz_0 > out.len || x.ptr == nullptr || __aion_ew_en_sz_0 > x.len || y.ptr == nullptr || __aion_ew_en_sz_0 > y.len) { __builtin_trap(); }"
+            ));
+            assert!(cpp.contains(
+                "out.ptr[__aion_ew_i_0] = ((((a) * (x.ptr[__aion_ew_i_0]))) + (y.ptr[__aion_ew_i_0]));"
+            ));
+            assert!(cpp.contains(
+                "if (x.ptr == nullptr || __aion_ew_en_sz_1 > x.len) { __builtin_trap(); }"
+            ));
+            assert!(cpp.contains(
+                "x.ptr[__aion_ew_i_1] = ((std::fmin(std::fmax(x.ptr[__aion_ew_i_1], lo), hi)) * (scale));"
+            ));
+            assert!(cpp.contains(
+                "if (dst.ptr == nullptr || __aion_ew_en_sz_2 > dst.len || src.ptr == nullptr || __aion_ew_en_sz_2 > src.len) { __builtin_trap(); }"
+            ));
+            assert!(cpp.contains("std::fma(std::sqrt(std::fabs(src.ptr[__aion_ew_i_2])), (-(((src.ptr[__aion_ew_i_2]) / (std::bit_cast<float>(UINT32_C(1073741824)))))), ((src.ptr[__aion_ew_i_2]) - (std::bit_cast<float>(UINT32_C(1065353216)))))"));
+            assert_eq!(cpp.matches("aion_rt::index_get<true>(").count(), 2);
+            assert_eq!(cpp.matches("aion_rt::index_set<true>(").count(), 2);
+        }
     }
 }
