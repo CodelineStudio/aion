@@ -10,16 +10,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 
 use aion_codegen_cpu::{CodegenOptions, CodegenTier};
 use aion_ir::{
-    AionDiagnostic, TopNode, compute_node_hashes, decode_b2_obj, encode_b2_obj, format_aion_module,
-    load_mix_manifest, parse_aion_module, verify_effect_lattice,
+    AionDiagnostic, TopNode, Type, compute_node_hashes, decode_b2_obj, encode_b2_obj,
+    format_aion_module, load_mix_manifest, parse_aion_module, verify_effect_lattice,
 };
 use aion_verify::{VerificationTier, VerifyConfig, verify_module};
 
 const DEFAULT_GEN_DIR: &str = "/opt/aion-build/gen";
+const DEFAULT_RUN_DIR: &str = "/opt/aion-build/run";
 const DEFAULT_GPU_DIR: &str = "/opt/aion-build/gpu";
 const DEFAULT_MIX_OUT_DIR: &str = "/opt/aion-build/mix_out";
 const DEFAULT_MIX_CACHE_DIR: &str = "/opt/aion-build/mix_cache";
@@ -28,6 +29,7 @@ const DEFAULT_MIX_WORK_DIR: &str = "/opt/aion-build/mix_work";
 enum CliError {
     Message(String),
     Silent,
+    Code(u8),
 }
 
 impl From<String> for CliError {
@@ -44,6 +46,7 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
         Err(CliError::Silent) => ExitCode::FAILURE,
+        Err(CliError::Code(code)) => ExitCode::from(code),
     }
 }
 
@@ -379,14 +382,40 @@ fn run() -> Result<(), CliError> {
         }
         "import-header" => {
             let iopts = parse_import_header_args(&args[1..])?;
-            let nodes = aion_codegen_cpu::import_c_header(
+            let nodes = aion_codegen_cpu::import_c_header_with_effects(
                 Path::new(iopts.header),
                 iopts.lib_id,
                 iopts.semver,
+                &iopts.effects,
             )
             .map_err(|diag| diag.to_json_capped())?;
             print!("{}", format_aion_module(&nodes));
             Ok(())
+        }
+        "upgrade" => {
+            let uopts = parse_upgrade_args(&args[1..])?;
+            let nodes = load_module(uopts.file)?;
+            let (upgraded, receipts) =
+                aion_ir::upgrade::auto_upgrade_module(&nodes, uopts.to_epoch)
+                    .map_err(|e| CliError::Message(e.to_owned()))?;
+            let formatted = format_aion_module(&upgraded);
+            if uopts.receipt {
+                let payload = serde_json::json!({
+                    "receipts": receipts,
+                    "module": formatted,
+                });
+                let json = serde_json::to_string_pretty(&payload)
+                    .map_err(|e| format!("failed to serialize upgrade output: {e}"))?;
+                println!("{json}");
+            } else {
+                print!("{formatted}");
+            }
+            Ok(())
+        }
+        "run" => {
+            let ropts = parse_run_args(&args[1..])?;
+            let nodes = load_module(ropts.file)?;
+            run_module_cmd(&nodes, ropts)
         }
         other => {
             print_usage();
@@ -425,6 +454,19 @@ struct ImportHeaderCliArgs<'a> {
     header: &'a str,
     lib_id: &'a str,
     semver: &'a str,
+    effects: Vec<String>,
+}
+
+struct UpgradeCliArgs<'a> {
+    file: &'a str,
+    to_epoch: u32,
+    receipt: bool,
+}
+
+struct RunCliArgs<'a> {
+    file: &'a str,
+    trace: bool,
+    march: Option<&'a str>,
 }
 
 struct IdiomsCliArgs<'a> {
@@ -930,10 +972,11 @@ fn parse_build_mix_args(rest: &[String]) -> Result<BuildMixCliArgs<'_>, String> 
 }
 
 fn parse_import_header_args(rest: &[String]) -> Result<ImportHeaderCliArgs<'_>, String> {
-    let usage = "usage: aion import-header <foo.h> --lib=<id> --semver=<range>";
+    let usage = "usage: aion import-header <foo.h> --lib=<id> --semver=<range> [--effect=<cap>]...";
     let mut header: Option<&str> = None;
     let mut lib_id: Option<&str> = None;
     let mut semver: Option<&str> = None;
+    let mut effects: Vec<String> = Vec::new();
     let mut i = 0;
     while i < rest.len() {
         let arg = rest[i].as_str();
@@ -963,6 +1006,19 @@ fn parse_import_header_args(rest: &[String]) -> Result<ImportHeaderCliArgs<'_>, 
             }
             semver = Some(val.as_str());
             i += 2;
+        } else if let Some(val) = arg.strip_prefix("--effect=") {
+            if val.is_empty() {
+                return Err("--effect value must not be empty".to_owned());
+            }
+            effects.push(val.to_owned());
+            i += 1;
+        } else if arg == "--effect" {
+            let val = rest.get(i + 1).ok_or_else(|| usage.to_owned())?;
+            if val.is_empty() {
+                return Err("--effect value must not be empty".to_owned());
+            }
+            effects.push(val.clone());
+            i += 2;
         } else if arg.starts_with('-') {
             return Err(format!("unexpected flag '{arg}' ({usage})"));
         } else if header.is_none() {
@@ -979,7 +1035,387 @@ fn parse_import_header_args(rest: &[String]) -> Result<ImportHeaderCliArgs<'_>, 
         header,
         lib_id,
         semver,
+        effects,
     })
+}
+
+fn parse_upgrade_args(rest: &[String]) -> Result<UpgradeCliArgs<'_>, String> {
+    let usage = "usage: aion upgrade <file.aion> --to-epoch=<N> [--receipt]";
+    let mut file: Option<&str> = None;
+    let mut to_epoch: Option<u32> = None;
+    let mut receipt = false;
+    let mut i = 0;
+    while i < rest.len() {
+        let arg = rest[i].as_str();
+        if let Some(val) = arg.strip_prefix("--to-epoch=") {
+            let parsed = parse_u64_flag("--to-epoch", val)?;
+            to_epoch = Some(
+                parsed
+                    .try_into()
+                    .map_err(|_| "--to-epoch exceeds u32::MAX".to_owned())?,
+            );
+            i += 1;
+        } else if arg == "--to-epoch" {
+            let val = rest.get(i + 1).ok_or_else(|| usage.to_owned())?;
+            let parsed = parse_u64_flag("--to-epoch", val)?;
+            to_epoch = Some(
+                parsed
+                    .try_into()
+                    .map_err(|_| "--to-epoch exceeds u32::MAX".to_owned())?,
+            );
+            i += 2;
+        } else if arg == "--receipt" {
+            receipt = true;
+            i += 1;
+        } else if arg.starts_with('-') {
+            return Err(format!("unexpected flag '{arg}' ({usage})"));
+        } else if file.is_none() {
+            file = Some(arg);
+            i += 1;
+        } else {
+            return Err(format!("unexpected positional argument '{arg}' ({usage})"));
+        }
+    }
+    let file = file.ok_or_else(|| usage.to_owned())?;
+    let to_epoch = to_epoch.ok_or_else(|| format!("missing --to-epoch=<N> ({usage})"))?;
+    Ok(UpgradeCliArgs {
+        file,
+        to_epoch,
+        receipt,
+    })
+}
+
+fn parse_run_args(rest: &[String]) -> Result<RunCliArgs<'_>, String> {
+    let usage = "usage: aion run <file.aion> [--trace] [--march=<cpu>]";
+    let mut file: Option<&str> = None;
+    let mut trace = false;
+    let mut march: Option<&str> = None;
+    let mut i = 0;
+    while i < rest.len() {
+        let arg = rest[i].as_str();
+        if arg == "--trace" {
+            trace = true;
+            i += 1;
+        } else if let Some(val) = arg.strip_prefix("--march=") {
+            if val.is_empty() {
+                return Err("--march value must not be empty".to_owned());
+            }
+            march = Some(val);
+            i += 1;
+        } else if arg == "--march" {
+            let val = rest.get(i + 1).ok_or_else(|| usage.to_owned())?;
+            if val.is_empty() {
+                return Err("--march value must not be empty".to_owned());
+            }
+            march = Some(val.as_str());
+            i += 2;
+        } else if arg.starts_with('-') {
+            return Err(format!("unexpected flag '{arg}' ({usage})"));
+        } else if file.is_none() {
+            file = Some(arg);
+            i += 1;
+        } else {
+            return Err(format!("unexpected positional argument '{arg}' ({usage})"));
+        }
+    }
+    let file = file.ok_or_else(|| usage.to_owned())?;
+    Ok(RunCliArgs { file, trace, march })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunRetKind {
+    Unit,
+    Int,
+    Ignored,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RunEntry {
+    id: String,
+    sym: String,
+    ret_kind: RunRetKind,
+}
+
+fn mangle_fn_id(id: &str) -> String {
+    let mut out = String::with_capacity("aion_fn_".len() + id.len() + 4);
+    out.push_str("aion_fn_");
+    for ch in id.chars() {
+        match ch {
+            '.' => out.push_str("__"),
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '_' => out.push(ch),
+            _ => out.push('_'),
+        }
+    }
+    out
+}
+
+fn classify_run_ret(ty: &Type) -> Option<RunRetKind> {
+    match ty {
+        Type::Unit => Some(RunRetKind::Unit),
+        Type::I32 | Type::U32 => Some(RunRetKind::Int),
+        _ => None,
+    }
+}
+
+fn select_run_entry(nodes: &[TopNode]) -> Result<RunEntry, String> {
+    for node in nodes {
+        if let TopNode::Fn(f) = node {
+            if f.id == "demo.main" && f.inputs.is_empty() {
+                if let Some(ret_kind) = classify_run_ret(&f.output.ty) {
+                    return Ok(RunEntry {
+                        id: f.id.clone(),
+                        sym: mangle_fn_id(&f.id),
+                        ret_kind,
+                    });
+                }
+            }
+        }
+    }
+    for node in nodes {
+        if let TopNode::Fn(f) = node {
+            if (f.id == "main" || f.id.ends_with(".main")) && f.inputs.is_empty() {
+                if let Some(ret_kind) = classify_run_ret(&f.output.ty) {
+                    return Ok(RunEntry {
+                        id: f.id.clone(),
+                        sym: mangle_fn_id(&f.id),
+                        ret_kind,
+                    });
+                }
+            }
+        }
+    }
+    for node in nodes {
+        if let TopNode::Fn(f) = node {
+            if f.inputs.is_empty() {
+                if let Some(ret_kind) = classify_run_ret(&f.output.ty) {
+                    return Ok(RunEntry {
+                        id: f.id.clone(),
+                        sym: mangle_fn_id(&f.id),
+                        ret_kind,
+                    });
+                }
+            }
+        }
+    }
+    for node in nodes {
+        if let TopNode::Fn(f) = node {
+            if f.id == "demo.hello_world" && f.inputs.is_empty() {
+                return Ok(RunEntry {
+                    id: f.id.clone(),
+                    sym: mangle_fn_id(&f.id),
+                    ret_kind: RunRetKind::Ignored,
+                });
+            }
+        }
+    }
+    Err("no zero-arg runnable entry function found (expected demo.main, *.main, or a zero-arg fn returning i32/u32/Unit)".to_owned())
+}
+
+fn strip_emitted_main_shim(cpp: &str) -> String {
+    const UNIT_SHIM: &str = "\nint main() {\n    aion_fn_demo__main();\n    return 0;\n}\n";
+    const RET_SHIM: &str =
+        "\nint main() {\n    return static_cast<int>(aion_fn_demo__main());\n}\n";
+    if let Some(stripped) = cpp.strip_suffix(RET_SHIM) {
+        stripped.to_owned()
+    } else if let Some(stripped) = cpp.strip_suffix(UNIT_SHIM) {
+        stripped.to_owned()
+    } else {
+        cpp.to_owned()
+    }
+}
+
+fn render_run_bootstrap(entry: &RunEntry, trace: bool) -> String {
+    let digest = blake3::hash(entry.id.as_bytes());
+    let b = digest.as_bytes();
+    let node_hash = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    let call_stmt = match entry.ret_kind {
+        RunRetKind::Unit => format!("    {}();\n", entry.sym),
+        RunRetKind::Int => format!("    aion_boot_rc = static_cast<int>({}());\n", entry.sym),
+        RunRetKind::Ignored => format!("    (void){}();\n", entry.sym),
+    };
+    let trace_block = if trace {
+        "    std::fprintf(\n\
+             stderr,\n\
+             \"{\\\"hwloc_cores\\\":%\" PRIu32 \",\\\"hwloc_l3_domains\\\":%\" PRIu32 \
+             \",\\\"stencil_jit\\\":%s,\\\"flight_records\\\":%zu,\\\"arena_used\\\":%zu,\\\"exit_code\\\":%d}\\n\",\n\
+             aion_boot_topo.physical_cores,\n\
+             aion_boot_topo.l3_domains,\n\
+             aion_boot_stencil_jit ? \"true\" : \"false\",\n\
+             aion_boot_fr_records,\n\
+             aion_boot_arena_used,\n\
+             aion_boot_rc);\n"
+    } else {
+        "    (void)aion_boot_topo;\n\
+             (void)aion_boot_stencil_jit;\n\
+             (void)aion_boot_fr_records;\n\
+             (void)aion_boot_arena_used;\n"
+    };
+
+    format!(
+        "\n#include <cinttypes>\n\
+         #include <cstddef>\n\
+         #include <cstdint>\n\
+         #include <cstdio>\n\
+         #include \"aion_epoch_arena.h\"\n\
+         #include \"aion_ffi_guard.h\"\n\
+         #include \"aion_flight_recorder.h\"\n\
+         #include \"aion_hwloc_probe.h\"\n\
+         #include \"aion_stencil_baker.h\"\n\
+         \n\
+         int main() {{\n\
+             AionCacheTopology aion_boot_topo{{}};\n\
+             (void)aion_probe_hwloc_topology(&aion_boot_topo);\n\
+             AionBakedStencil aion_boot_stencil{{}};\n\
+             const std::int32_t aion_boot_stencil_rc =\n\
+                 aion_stencil_bake_ge_threshold(&aion_boot_stencil, UINT64_C(4096));\n\
+             const std::uint64_t aion_boot_stencil_hit =\n\
+                 (aion_boot_stencil_rc == 0)\n\
+                     ? aion_stencil_exec(&aion_boot_stencil, UINT64_C(4096))\n\
+                     : UINT64_C(0);\n\
+             const bool aion_boot_stencil_jit =\n\
+                 (aion_boot_stencil_rc == 0 && aion_boot_stencil.is_jit_x86_64 != 0 &&\n\
+                  aion_boot_stencil_hit == UINT64_C(1));\n\
+             aion_stencil_free(&aion_boot_stencil);\n\
+             AionEpochArena aion_boot_arena{{}};\n\
+             (void)aion_arena_init(&aion_boot_arena, static_cast<std::size_t>(4096u));\n\
+             aion_arena_reset(&aion_boot_arena);\n\
+             AionFlightAtomicU64 aion_boot_fr_slots[64]{{}};\n\
+             AionFlightRing aion_boot_fr{{}};\n\
+             (void)aion_fr_init(&aion_boot_fr, aion_boot_fr_slots, static_cast<std::size_t>(64u));\n\
+             const std::uint32_t aion_boot_entry_hash = UINT32_C({node_hash});\n\
+             aion_fr_record(&aion_boot_fr, aion_boot_entry_hash,\n\
+                            static_cast<std::uint16_t>(0u), static_cast<std::uint16_t>(1u));\n\
+             int aion_boot_rc = 0;\n\
+         {call_stmt}\
+             aion_fr_record(&aion_boot_fr, aion_boot_entry_hash,\n\
+                            static_cast<std::uint16_t>(0u),\n\
+                            static_cast<std::uint16_t>(aion_boot_rc & 0xFFFF));\n\
+             const std::size_t aion_boot_fr_records = aion_fr_count(&aion_boot_fr);\n\
+             const std::size_t aion_boot_arena_used = aion_arena_used(&aion_boot_arena);\n\
+             aion_arena_destroy(&aion_boot_arena);\n\
+         {trace_block}\
+             return aion_boot_rc;\n\
+         }}\n"
+    )
+}
+
+fn run_checked_cmd(cmd: &mut Command, label: &str) -> Result<(), String> {
+    let output = cmd
+        .output()
+        .map_err(|e| format!("{label}: failed to invoke compiler: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("{label}: failed ({}): {}", output.status, stderr.trim()));
+    }
+    Ok(())
+}
+
+fn write_run_file(path: &Path, content: &str) -> Result<(), String> {
+    fs::write(path, content).map_err(|e| format!("failed to write {}: {e}", path.display()))
+}
+
+fn run_module_cmd(nodes: &[TopNode], ropts: RunCliArgs<'_>) -> Result<(), CliError> {
+    verify_effect_lattice(nodes).map_err(|diag| diag.to_json_capped())?;
+    let entry = select_run_entry(nodes)?;
+    let cg_opts = CodegenOptions {
+        opt_level: "O2".to_owned(),
+        march: ropts.march.map(str::to_owned),
+        default_tier: CodegenTier::Tier2FuzzSanitized,
+        ..CodegenOptions::default()
+    };
+    let emitted = aion_codegen_cpu::emit_cpp23_with_options(nodes, ropts.file, &cg_opts)
+        .map_err(|diag| diag.to_json_capped())?;
+    let mut full_cpp = strip_emitted_main_shim(&emitted);
+    full_cpp.push_str(&render_run_bootstrap(&entry, ropts.trace));
+
+    let run_dir = Path::new(DEFAULT_RUN_DIR);
+    fs::create_dir_all(run_dir)
+        .map_err(|e| format!("failed to create {}: {e}", run_dir.display()))?;
+
+    let headers: [(&str, &str); 7] = [
+        ("aion_std_io.h", aion_runtime::runtime_h_source()),
+        ("aion_rt_helpers.hpp", aion_runtime::runtime_helpers_hpp_source()),
+        ("aion_hwloc_probe.h", aion_runtime::hwloc_probe_h_source()),
+        ("aion_stencil_baker.h", aion_runtime::stencil_baker_h_source()),
+        ("aion_flight_recorder.h", aion_runtime::flight_recorder_h_source()),
+        ("aion_epoch_arena.h", aion_runtime::epoch_arena_h_source()),
+        ("aion_ffi_guard.h", aion_runtime::ffi_guard_h_source()),
+    ];
+    for (name, content) in headers {
+        write_run_file(&run_dir.join(name), content)?;
+    }
+
+    let c_sources: [(&str, &str); 6] = [
+        ("aion_hwloc_probe", aion_runtime::hwloc_probe_c_source()),
+        ("aion_stencil_baker", aion_runtime::stencil_baker_c_source()),
+        ("aion_flight_recorder", aion_runtime::flight_recorder_c_source()),
+        ("aion_epoch_arena", aion_runtime::epoch_arena_c_source()),
+        ("aion_ffi_guard", aion_runtime::ffi_guard_c_source()),
+        ("aion_std_io", aion_runtime::runtime_c_source()),
+    ];
+    let mut obj_paths = Vec::with_capacity(c_sources.len() + 1);
+    for (stem, content) in c_sources {
+        let c_path = run_dir.join(format!("{stem}.c"));
+        let obj_path = run_dir.join(format!("{stem}.o"));
+        write_run_file(&c_path, content)?;
+        let mut c_cmd = Command::new("clang");
+        c_cmd.arg("-std=c17").arg("-O2");
+        if let Some(march) = ropts.march {
+            c_cmd.arg(format!("-march={march}"));
+        }
+        c_cmd
+            .arg("-Wall")
+            .arg("-Wextra")
+            .arg("-Werror")
+            .arg("-I")
+            .arg(run_dir)
+            .arg("-c")
+            .arg(&c_path)
+            .arg("-o")
+            .arg(&obj_path);
+        run_checked_cmd(&mut c_cmd, &format!("clang.{stem}"))?;
+        obj_paths.push(obj_path);
+    }
+
+    let cpp_path = run_dir.join("run_main.cpp");
+    let cpp_obj = run_dir.join("run_main.o");
+    let exe_path = run_dir.join("aion_run_bin");
+    write_run_file(&cpp_path, &full_cpp)?;
+
+    let mut cpp_cmd = Command::new("clang++");
+    cpp_cmd.arg("-std=c++23").arg("-O2").arg("-ffp-contract=off");
+    if let Some(march) = ropts.march {
+        cpp_cmd.arg(format!("-march={march}"));
+    }
+    cpp_cmd
+        .arg("-Wall")
+        .arg("-Wextra")
+        .arg("-Werror")
+        .arg("-I")
+        .arg(run_dir)
+        .arg("-c")
+        .arg(&cpp_path)
+        .arg("-o")
+        .arg(&cpp_obj);
+    run_checked_cmd(&mut cpp_cmd, "clang++.run_main")?;
+    obj_paths.push(cpp_obj);
+
+    let mut link_cmd = Command::new("clang++");
+    for obj in &obj_paths {
+        link_cmd.arg(obj);
+    }
+    link_cmd.arg("-ldl").arg("-o").arg(&exe_path);
+    run_checked_cmd(&mut link_cmd, "clang++.run_link")?;
+
+    let status = Command::new(&exe_path)
+        .status()
+        .map_err(|e| format!("failed to execute {}: {e}", exe_path.display()))?;
+    if status.success() {
+        Ok(())
+    } else {
+        let code = status.code().unwrap_or(1).clamp(1, 255) as u8;
+        Err(CliError::Code(code))
+    }
 }
 
 fn parse_idioms_args(rest: &[String]) -> Result<IdiomsCliArgs<'_>, String> {
@@ -1064,5 +1500,95 @@ fn print_usage() {
     eprintln!("  aion verify <file.aion> [--esbmc-timeout-ms=N] [--no-fuzz] [--no-esbmc] [--no-shadow] [--json]");
     eprintln!("  aion build <file.aion> -o <exe> [--verify] [--opt=O2|O3] [--march=<cpu>] [--esbmc-timeout-ms=N]");
     eprintln!("  aion build-mix <file.aim> (-o <exe> | --lib [--out-dir=<dir>]) [--verify] [--opt=O2|O3] [--march=<cpu>] [--esbmc-timeout-ms=N]");
-    eprintln!("  aion import-header <foo.h> --lib=<id> --semver=<range>");
+    eprintln!("  aion run <file.aion> [--trace] [--march=<cpu>]");
+    eprintln!("  aion upgrade <file.aion> --to-epoch=<N> [--receipt]");
+    eprintln!("  aion import-header <foo.h> --lib=<id> --semver=<range> [--effect=<cap>]...");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn parses_import_header_repeatable_effects() {
+        let a = args(&[
+            "foo.h",
+            "--lib=foo",
+            "--semver=^1.0.0",
+            "--effect=io.fs",
+            "--effect",
+            "ffi.external",
+        ]);
+        let parsed = parse_import_header_args(&a).expect("parses repeatable --effect");
+        assert_eq!(parsed.header, "foo.h");
+        assert_eq!(parsed.lib_id, "foo");
+        assert_eq!(parsed.semver, "^1.0.0");
+        assert_eq!(
+            parsed.effects,
+            vec!["io.fs".to_owned(), "ffi.external".to_owned()]
+        );
+
+        let empty = args(&["foo.h", "--lib=foo", "--semver=^1.0.0", "--effect="]);
+        assert!(parse_import_header_args(&empty).is_err());
+    }
+
+    #[test]
+    fn parses_upgrade_and_run_args() {
+        let ua = args(&["mod.aion", "--to-epoch=2", "--receipt"]);
+        let up = parse_upgrade_args(&ua).expect("parses upgrade args");
+        assert_eq!(up.file, "mod.aion");
+        assert_eq!(up.to_epoch, 2);
+        assert!(up.receipt);
+        assert!(parse_upgrade_args(&args(&["mod.aion"])).is_err());
+
+        let ra = args(&["mod.aion", "--trace", "--march=x86-64-v3"]);
+        let rp = parse_run_args(&ra).expect("parses run args");
+        assert_eq!(rp.file, "mod.aion");
+        assert!(rp.trace);
+        assert_eq!(rp.march, Some("x86-64-v3"));
+        assert!(parse_run_args(&args(&["mod.aion", "--march="])).is_err());
+    }
+
+    #[test]
+    fn strips_emitted_main_shim_and_selects_entry() {
+        let sample = "// hdr\nint main() {\n    return static_cast<int>(aion_fn_demo__main());\n}\n";
+        assert_eq!(strip_emitted_main_shim(sample), "// hdr");
+
+        let unit = "// hdr\nint main() {\n    aion_fn_demo__main();\n    return 0;\n}\n";
+        assert_eq!(strip_emitted_main_shim(unit), "// hdr");
+
+        let untouched = "// hdr\nstd::int32_t aion_fn_foo__bar() noexcept { return 0; }\n";
+        assert_eq!(strip_emitted_main_shim(untouched), untouched);
+
+        let src = "\
+@epoch(1)
+@intent(\"Return 7\")
+@provenance(human,1,aion.test)
+@effects(pure)
+@fp(strict)
+fn demo.main()->rc:i32{
+  return i32(7);
+}
+";
+        let nodes = parse_aion_module(src).expect("parses");
+        let entry = select_run_entry(&nodes).expect("selects entry");
+        assert_eq!(entry.id, "demo.main");
+        assert_eq!(entry.sym, "aion_fn_demo__main");
+        assert_eq!(entry.ret_kind, RunRetKind::Int);
+
+        let boot = render_run_bootstrap(&entry, true);
+        assert!(boot.contains("aion_probe_hwloc_topology"));
+        assert!(boot.contains("aion_stencil_bake_ge_threshold"));
+        assert!(boot.contains("aion_fr_init"));
+        assert!(boot.contains("aion_arena_init"));
+        assert!(boot.contains("hwloc_cores"));
+        assert!(boot.contains("stencil_jit"));
+        assert!(boot.contains("flight_records"));
+        assert!(boot.contains("arena_used"));
+        assert!(boot.contains("exit_code"));
+    }
 }
