@@ -37,6 +37,7 @@ struct CppCtx<'a> {
     div_u_vars: BTreeMap<String, u64>,
     proved_mul_vars: BTreeMap<String, u64>,
     in_contract: bool,
+    current_fn_fp: &'a str,
 }
 
 impl<'a> CppCtx<'a> {
@@ -109,6 +110,7 @@ impl<'a> CppCtx<'a> {
             div_u_vars: BTreeMap::new(),
             proved_mul_vars: BTreeMap::new(),
             in_contract: false,
+            current_fn_fp: "",
         }
     }
 
@@ -1112,122 +1114,128 @@ fn format_fn_signature(f: &FnNode) -> String {
     format!("inline {ret_ty} {fn_name}({params})")
 }
 
-fn emit_fn_node(
-    ctx: &mut CppCtx<'_>,
+fn emit_fn_node<'a>(
+    ctx: &mut CppCtx<'a>,
     out: &mut String,
-    f: &FnNode,
+    f: &'a FnNode,
     escaped_src: &str,
     line: usize,
 ) -> Result<(), AionDiagnostic> {
-    let tier = ctx.opts.tier_for(&f.id);
-    ctx.div_u_vars.clear();
-    ctx.proved_mul_vars.clear();
-    let sig = format_fn_signature(f);
-    let is_unit = f.output.ty == Type::Unit;
-    let has_loop = contains_loop(&f.body);
+    let prev_fp = ctx.current_fn_fp;
+    ctx.current_fn_fp = f.fp.as_str();
+    let res = (|| -> Result<(), AionDiagnostic> {
+        let tier = ctx.opts.tier_for(&f.id);
+        ctx.div_u_vars.clear();
+        ctx.proved_mul_vars.clear();
+        let sig = format_fn_signature(f);
+        let is_unit = f.output.ty == Type::Unit;
+        let has_loop = contains_loop(&f.body);
 
-    let mut env: Vec<(String, Type)> = f
-        .inputs
-        .iter()
-        .map(|p| (p.name.clone(), p.ty.clone()))
-        .collect();
+        let mut env: Vec<(String, Type)> = f
+            .inputs
+            .iter()
+            .map(|p| (p.name.clone(), p.ty.clone()))
+            .collect();
 
-    let _ = writeln!(out, "{sig} noexcept {{");
-    if tier == CodegenTier::Tier1SmtProved && f.fp == "reassociative" {
-        out.push_str("#if defined(__clang__)\n");
-        out.push_str("#pragma clang fp contract(fast)\n");
-        out.push_str("#endif\n");
-    }
-
-    // Bind __restrict pointer aliases for disjoint SliceMut params on Tier-1.
-    if tier == CodegenTier::Tier1SmtProved {
-        for p in &f.inputs {
-            if let Type::SliceMut { elem } = &p.ty {
-                let elem_cpp = cpp_type(elem);
-                let pname = mangle_var(&p.name);
-                let _ = writeln!(
-                    out,
-                    "    [[maybe_unused]] {elem_cpp}* __restrict __rptr_{pname} = {pname}.ptr;"
-                );
-            }
+        let _ = writeln!(out, "{sig} noexcept {{");
+        if tier == CodegenTier::Tier1SmtProved && f.fp == "reassociative" {
+            out.push_str("#if defined(__clang__)\n");
+            out.push_str("#pragma clang fp contract(fast)\n");
+            out.push_str("#endif\n");
         }
-    }
 
-    // Emit @requires checks according to tier (keep bounds checks ON inside contracts!).
-    ctx.in_contract = true;
-    for req in &f.requires {
-        let req_cpp = emit_expr(ctx, &f.id, tier, req, &env)?;
-        match tier {
-            CodegenTier::Tier1SmtProved => {
-                if !req_cpp.contains("aion_rt::trap_")
-                    && !req_cpp.contains("aion_rt::index_")
-                    && !req_cpp.contains("aion_rt::vload")
-                {
-                    let _ = writeln!(out, "    [[assume({req_cpp})]];");
-                } else {
-                    let _ = writeln!(out, "    // @tier1-proved requires (trap-helper elided)");
+        // Bind __restrict pointer aliases for disjoint SliceMut params on Tier-1.
+        if tier == CodegenTier::Tier1SmtProved {
+            for p in &f.inputs {
+                if let Type::SliceMut { elem } = &p.ty {
+                    let elem_cpp = cpp_type(elem);
+                    let pname = mangle_var(&p.name);
+                    let _ = writeln!(
+                        out,
+                        "    [[maybe_unused]] {elem_cpp}* __restrict __rptr_{pname} = {pname}.ptr;"
+                    );
                 }
             }
-            CodegenTier::Tier2FuzzSanitized => {
-                let req_cond = strip_outer_parens(&req_cpp);
-                let _ = writeln!(out, "    if (!({req_cond})) __builtin_trap();");
-            }
         }
-    }
-    ctx.in_contract = false;
 
-    if !is_unit {
-        let ret_ty = cpp_type(&f.output.ty);
-        let _ = writeln!(out, "    {ret_ty} __aion_ret{{}};");
-    }
-    if has_loop {
-        out.push_str("    [[maybe_unused]] bool __returning = false;\n");
-    }
-    out.push_str("    do {\n");
-    let _ = writeln!(out, "#line {line} \"{escaped_src}\"");
-    emit_stmt(ctx, out, &f.id, tier, &f.body, !is_unit, true, 0, 2, &mut env)?;
-    out.push_str("    } while (false);\n");
-
-    // Emit @ensures checks according to tier.
-    if !f.ensures.is_empty() {
-        let mut ens_env = env.clone();
-        if !is_unit {
-            let ret_ty = cpp_type(&f.output.ty);
-            let out_var = mangle_var(&f.output.name);
-            let _ = writeln!(
-                out,
-                "    [[maybe_unused]] const {ret_ty}& {out_var} = __aion_ret;"
-            );
-            ens_env.push((f.output.name.clone(), f.output.ty.clone()));
-        }
+        // Emit @requires checks according to tier (keep bounds checks ON inside contracts!).
         ctx.in_contract = true;
-        for ens in &f.ensures {
-            let ens_cpp = emit_expr(ctx, &f.id, tier, ens, &ens_env)?;
+        for req in &f.requires {
+            let req_cpp = emit_expr(ctx, &f.id, tier, req, &env)?;
             match tier {
                 CodegenTier::Tier1SmtProved => {
-                    if !ens_cpp.contains("aion_rt::trap_")
-                        && !ens_cpp.contains("aion_rt::index_")
-                        && !ens_cpp.contains("aion_rt::vload")
+                    if !req_cpp.contains("aion_rt::trap_")
+                        && !req_cpp.contains("aion_rt::index_")
+                        && !req_cpp.contains("aion_rt::vload")
                     {
-                        let _ = writeln!(out, "    [[assume({ens_cpp})]];");
+                        let _ = writeln!(out, "    [[assume({req_cpp})]];");
                     } else {
-                        let _ = writeln!(out, "    // @tier1-proved ensures (trap-helper elided)");
+                        let _ = writeln!(out, "    // @tier1-proved requires (trap-helper elided)");
                     }
                 }
                 CodegenTier::Tier2FuzzSanitized => {
-                    let ens_cond = strip_outer_parens(&ens_cpp);
-                    let _ = writeln!(out, "    if (!({ens_cond})) __builtin_trap();");
+                    let req_cond = strip_outer_parens(&req_cpp);
+                    let _ = writeln!(out, "    if (!({req_cond})) __builtin_trap();");
                 }
             }
         }
         ctx.in_contract = false;
-    }
 
-    if !is_unit {
-        out.push_str("    return __aion_ret;\n");
-    }
-    out.push_str("}\n");
-    Ok(())
+        if !is_unit {
+            let ret_ty = cpp_type(&f.output.ty);
+            let _ = writeln!(out, "    {ret_ty} __aion_ret{{}};");
+        }
+        if has_loop {
+            out.push_str("    [[maybe_unused]] bool __returning = false;\n");
+        }
+        out.push_str("    do {\n");
+        let _ = writeln!(out, "#line {line} \"{escaped_src}\"");
+        emit_stmt(ctx, out, &f.id, tier, &f.body, !is_unit, true, 0, 2, &mut env)?;
+        out.push_str("    } while (false);\n");
+
+        // Emit @ensures checks according to tier.
+        if !f.ensures.is_empty() {
+            let mut ens_env = env.clone();
+            if !is_unit {
+                let ret_ty = cpp_type(&f.output.ty);
+                let out_var = mangle_var(&f.output.name);
+                let _ = writeln!(
+                    out,
+                    "    [[maybe_unused]] const {ret_ty}& {out_var} = __aion_ret;"
+                );
+                ens_env.push((f.output.name.clone(), f.output.ty.clone()));
+            }
+            ctx.in_contract = true;
+            for ens in &f.ensures {
+                let ens_cpp = emit_expr(ctx, &f.id, tier, ens, &ens_env)?;
+                match tier {
+                    CodegenTier::Tier1SmtProved => {
+                        if !ens_cpp.contains("aion_rt::trap_")
+                            && !ens_cpp.contains("aion_rt::index_")
+                            && !ens_cpp.contains("aion_rt::vload")
+                        {
+                            let _ = writeln!(out, "    [[assume({ens_cpp})]];");
+                        } else {
+                            let _ = writeln!(out, "    // @tier1-proved ensures (trap-helper elided)");
+                        }
+                    }
+                    CodegenTier::Tier2FuzzSanitized => {
+                        let ens_cond = strip_outer_parens(&ens_cpp);
+                        let _ = writeln!(out, "    if (!({ens_cond})) __builtin_trap();");
+                    }
+                }
+            }
+            ctx.in_contract = false;
+        }
+
+        if !is_unit {
+            out.push_str("    return __aion_ret;\n");
+        }
+        out.push_str("}\n");
+        Ok(())
+    })();
+    ctx.current_fn_fp = prev_fp;
+    res
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2016,6 +2024,349 @@ fn emit_byte_copy_loop(
     Ok(())
 }
 
+struct F32DotProductLoop<'a> {
+    acc_name: &'a str,
+    a_name: &'a str,
+    b_name: &'a str,
+}
+
+enum DotLetRhs<'a> {
+    Load { slice: &'a str },
+    Mul { lhs: &'a Expr, rhs: &'a Expr },
+}
+
+struct DotLet<'a> {
+    name: &'a str,
+    rhs: DotLetRhs<'a>,
+}
+
+fn is_f32_slice_or_mut(ty: &Type) -> bool {
+    matches!(ty, Type::Slice { elem } | Type::SliceMut { elem } if elem.as_ref() == &Type::F32)
+}
+
+fn match_f32_index_get<'a>(expr: &'a Expr, var: &str) -> Option<&'a str> {
+    let Expr::IndexGet {
+        base,
+        index,
+        elem_type,
+    } = expr
+    else {
+        return None;
+    };
+    if *elem_type != Type::F32 {
+        return None;
+    }
+    let Expr::Ref(slice_name) = base.as_ref() else {
+        return None;
+    };
+    if !matches!(index.as_ref(), Expr::Ref(idx_var) if idx_var == var) {
+        return None;
+    }
+    Some(slice_name.as_str())
+}
+
+fn resolve_dot_operand<'a>(
+    expr: &'a Expr,
+    var: &str,
+    lets: &[DotLet<'a>],
+    max_let_idx: usize,
+    used: &mut [bool],
+) -> Option<&'a str> {
+    if let Some(slice_name) = match_f32_index_get(expr, var) {
+        if lets.iter().any(|l| l.name == slice_name) {
+            return None;
+        }
+        return Some(slice_name);
+    }
+    let Expr::Ref(r) = expr else {
+        return None;
+    };
+    let (idx, bound) = lets[..max_let_idx]
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, l)| l.name == r.as_str())?;
+    let DotLetRhs::Load { slice } = bound.rhs else {
+        return None;
+    };
+    if lets.iter().any(|l| l.name == slice) {
+        return None;
+    }
+    used[idx] = true;
+    Some(slice)
+}
+
+fn match_f32_dot_product_loop<'a>(
+    var: &str,
+    ty: &Type,
+    step: Option<&Expr>,
+    body: &'a Expr,
+    env: &[(String, Type)],
+) -> Option<F32DotProductLoop<'a>> {
+    if !is_unsigned_int_type(ty) {
+        return None;
+    }
+    if let Some(step_expr) = step {
+        if uint_const_val(step_expr) != Some(1) {
+            return None;
+        }
+    }
+
+    // Peel up to 2 immutable f32 slice loads and at most 1 immutable f32 product binding.
+    let mut cur = unwrap_single_seq(body);
+    let mut lets: Vec<DotLet<'a>> = Vec::new();
+    let mut load_count = 0usize;
+    let mut mul_count = 0usize;
+    while lets.len() < 3 {
+        let Expr::Let {
+            name,
+            is_mut: false,
+            ty: let_ty,
+            val,
+            body: next,
+        } = cur
+        else {
+            break;
+        };
+        if *let_ty != Type::F32
+            || name == var
+            || lets.iter().any(|l| l.name == name.as_str())
+        {
+            break;
+        }
+        if let Some(slice_name) = match_f32_index_get(val.as_ref(), var) {
+            if load_count >= 2 {
+                break;
+            }
+            lets.push(DotLet {
+                name: name.as_str(),
+                rhs: DotLetRhs::Load { slice: slice_name },
+            });
+            load_count += 1;
+            cur = unwrap_single_seq(next);
+        } else if let Expr::ScalarAlu {
+            op,
+            ty: alu_ty,
+            args,
+            ..
+        } = val.as_ref()
+        {
+            if mul_count >= 1
+                || !matches!(op.as_str(), "mul" | "fmul")
+                || *alu_ty != Type::F32
+                || args.len() != 2
+            {
+                break;
+            }
+            lets.push(DotLet {
+                name: name.as_str(),
+                rhs: DotLetRhs::Mul {
+                    lhs: &args[0],
+                    rhs: &args[1],
+                },
+            });
+            mul_count += 1;
+            cur = unwrap_single_seq(next);
+        } else {
+            break;
+        }
+    }
+
+    // Body must terminate in a single `set acc = ...;` with unit continuation.
+    let Expr::SetMut {
+        target: acc_name,
+        field: None,
+        index: None,
+        val: set_val,
+        body: set_body,
+    } = cur
+    else {
+        return None;
+    };
+    if !matches!(unwrap_single_seq(set_body), Expr::Unit) {
+        return None;
+    }
+    if acc_name == var || lets.iter().any(|l| l.name == acc_name.as_str()) {
+        return None;
+    }
+
+    let Expr::ScalarAlu {
+        op,
+        ty: set_ty,
+        args,
+        ..
+    } = set_val.as_ref()
+    else {
+        return None;
+    };
+    if *set_ty != Type::F32 {
+        return None;
+    }
+
+    let mut used = vec![false; lets.len()];
+    let (a_name, b_name) = match op.as_str() {
+        "fma" if args.len() == 3 => {
+            if !matches!(&args[2], Expr::Ref(r) if r == acc_name) {
+                return None;
+            }
+            let a = resolve_dot_operand(&args[0], var, &lets, lets.len(), &mut used)?;
+            let b = resolve_dot_operand(&args[1], var, &lets, lets.len(), &mut used)?;
+            (a, b)
+        }
+        "add" | "fadd" if args.len() == 2 => {
+            let prod_expr = if matches!(&args[0], Expr::Ref(r) if r == acc_name) {
+                &args[1]
+            } else if matches!(&args[1], Expr::Ref(r) if r == acc_name) {
+                &args[0]
+            } else {
+                return None;
+            };
+            match prod_expr {
+                Expr::ScalarAlu {
+                    op: mul_op,
+                    ty: mul_ty,
+                    args: mul_args,
+                    ..
+                } if matches!(mul_op.as_str(), "mul" | "fmul")
+                    && *mul_ty == Type::F32
+                    && mul_args.len() == 2 =>
+                {
+                    let a = resolve_dot_operand(&mul_args[0], var, &lets, lets.len(), &mut used)?;
+                    let b = resolve_dot_operand(&mul_args[1], var, &lets, lets.len(), &mut used)?;
+                    (a, b)
+                }
+                Expr::Ref(p_name) => {
+                    let (p_idx, p_let) = lets
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .find(|(_, l)| l.name == p_name.as_str())?;
+                    let DotLetRhs::Mul { lhs, rhs } = p_let.rhs else {
+                        return None;
+                    };
+                    used[p_idx] = true;
+                    let a = resolve_dot_operand(lhs, var, &lets, p_idx, &mut used)?;
+                    let b = resolve_dot_operand(rhs, var, &lets, p_idx, &mut used)?;
+                    (a, b)
+                }
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+
+    // Every peeled immutable binding must be consumed so nothing is silently dropped.
+    if !used.iter().all(|&u| u) {
+        return None;
+    }
+
+    if a_name == var || b_name == var || a_name == acc_name.as_str() || b_name == acc_name.as_str()
+    {
+        return None;
+    }
+
+    let acc_ty = env
+        .iter()
+        .rev()
+        .find(|(n, _)| n == acc_name)
+        .map(|(_, t)| t)?;
+    let a_ty = env.iter().rev().find(|(n, _)| n == a_name).map(|(_, t)| t)?;
+    let b_ty = env.iter().rev().find(|(n, _)| n == b_name).map(|(_, t)| t)?;
+    if *acc_ty != Type::F32 || !is_f32_slice_or_mut(a_ty) || !is_f32_slice_or_mut(b_ty) {
+        return None;
+    }
+
+    Some(F32DotProductLoop {
+        acc_name: acc_name.as_str(),
+        a_name,
+        b_name,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_f32_dot_product_loop(
+    ctx: &mut CppCtx<'_>,
+    out: &mut String,
+    fn_id: &str,
+    tier: CodegenTier,
+    ty: &Type,
+    start: &Expr,
+    end: &Expr,
+    matched: &F32DotProductLoop<'_>,
+    indent: usize,
+    env: &[(String, Type)],
+) -> Result<(), AionDiagnostic> {
+    ctx.needs_helpers = true;
+    let pad = "    ".repeat(indent);
+    let inner_pad = "    ".repeat(indent + 1);
+    let body_pad = "    ".repeat(indent + 2);
+    let loop_pad = "    ".repeat(indent + 3);
+    let ty_cpp = cpp_type(ty);
+    let acc_cpp = mangle_var(matched.acc_name);
+    let a_cpp = mangle_var(matched.a_name);
+    let b_cpp = mangle_var(matched.b_name);
+    let start_cpp = emit_expr(ctx, fn_id, tier, start, env)?;
+    let end_cpp = emit_expr(ctx, fn_id, tier, end, env)?;
+
+    let cid = ctx.tmp_counter;
+    ctx.tmp_counter += 1;
+    let st_v = format!("__aion_dot_st_{cid}");
+    let en_v = format!("__aion_dot_en_{cid}");
+    let en_sz_v = format!("__aion_dot_en_sz_{cid}");
+    let i_v = format!("__aion_dot_i_{cid}");
+    let vacc_v = format!("__aion_dot_vacc_{cid}");
+
+    let _ = writeln!(out, "{pad}{{");
+    let _ = writeln!(out, "{inner_pad}const {ty_cpp} {st_v} = {start_cpp};");
+    let _ = writeln!(out, "{inner_pad}const {ty_cpp} {en_v} = {end_cpp};");
+    let _ = writeln!(out, "{inner_pad}if ({st_v} < {en_v}) {{");
+    let _ = writeln!(
+        out,
+        "{body_pad}const std::size_t {en_sz_v} = static_cast<std::size_t>({en_v});"
+    );
+    if matched.a_name == matched.b_name {
+        let _ = writeln!(
+            out,
+            "{body_pad}if ({a_cpp}.ptr == nullptr || {en_sz_v} > {a_cpp}.len) {{ __builtin_trap(); }}"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "{body_pad}if ({a_cpp}.ptr == nullptr || {b_cpp}.ptr == nullptr || {en_sz_v} > {a_cpp}.len || {en_sz_v} > {b_cpp}.len) {{ __builtin_trap(); }}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "{body_pad}aion_rt::AionVec<float, 16> {vacc_v} = aion_rt::vsplat<float, 16>(0.0f);"
+    );
+    let _ = writeln!(
+        out,
+        "{body_pad}std::size_t {i_v} = static_cast<std::size_t>({st_v});"
+    );
+    let _ = writeln!(
+        out,
+        "{body_pad}for (; {en_sz_v} - {i_v} >= 16u; {i_v} += 16u) {{"
+    );
+    let _ = writeln!(
+        out,
+        "{loop_pad}{vacc_v} = aion_rt::vfma(aion_rt::vload<false, 16>({a_cpp}, {i_v}), aion_rt::vload<false, 16>({b_cpp}, {i_v}), {vacc_v});"
+    );
+    let _ = writeln!(out, "{body_pad}}}");
+    let _ = writeln!(
+        out,
+        "{body_pad}{acc_cpp} = {acc_cpp} + aion_rt::vreduce_add({vacc_v});"
+    );
+    let _ = writeln!(out, "{body_pad}for (; {i_v} < {en_sz_v}; ++{i_v}) {{");
+    let _ = writeln!(
+        out,
+        "{loop_pad}{acc_cpp} = {acc_cpp} + {a_cpp}.ptr[{i_v}] * {b_cpp}.ptr[{i_v}];"
+    );
+    let _ = writeln!(out, "{body_pad}}}");
+    let _ = writeln!(out, "{inner_pad}}}");
+    let _ = writeln!(out, "{pad}}}");
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_for_range_stmt(
     ctx: &mut CppCtx<'_>,
@@ -2038,6 +2389,13 @@ fn emit_for_range_stmt(
         return emit_byte_copy_loop(
             ctx, out, fn_id, tier, ty, start, end, &copy_loop, indent, env,
         );
+    }
+    if tier == CodegenTier::Tier1SmtProved && ctx.current_fn_fp == "reassociative" {
+        if let Some(dot_loop) = match_f32_dot_product_loop(var, ty, step, body, env) {
+            return emit_f32_dot_product_loop(
+                ctx, out, fn_id, tier, ty, start, end, &dot_loop, indent, env,
+            );
+        }
     }
     let pad = "    ".repeat(indent);
     let ty_cpp = cpp_type(ty);
@@ -3825,5 +4183,261 @@ mod tests {
         assert!(cpp.contains("src.ptr == nullptr || dst.ptr == nullptr"));
         assert!(cpp.contains("std::numeric_limits<std::uint32_t>::max() - __aion_cp_last_s_0"));
         assert!(cpp.contains("aion_rt::index_set<true>(dst,"));
+    }
+
+    #[test]
+    fn auto_vectorizes_tier1_reassociative_f32_dot_product() {
+        let f32_slice = Type::Slice {
+            elem: Box::new(Type::F32),
+        };
+        let make_dot_fn = |id: &str, fp: &str, loop_body: Expr| TopNode::Fn(FnNode {
+            lang_epoch: LANG_EPOCH,
+            id: id.to_owned(),
+            intent: format!("dot {id}"),
+            provenance: Provenance {
+                author: "human".to_owned(),
+                epoch: LANG_EPOCH,
+                tool: "test".to_owned(),
+            },
+            effects: vec!["pure".to_owned()],
+            fp: fp.to_owned(),
+            max_depth: None,
+            inputs: vec![
+                Param {
+                    name: "a".to_owned(),
+                    ty: f32_slice.clone(),
+                },
+                Param {
+                    name: "b".to_owned(),
+                    ty: f32_slice.clone(),
+                },
+                Param {
+                    name: "n".to_owned(),
+                    ty: Type::U32,
+                },
+            ],
+            output: Param {
+                name: "out".to_owned(),
+                ty: Type::F32,
+            },
+            requires: vec![],
+            ensures: vec![],
+            scalar_oracle: None,
+            body: Expr::Let {
+                name: "acc".to_owned(),
+                is_mut: true,
+                ty: Type::F32,
+                val: Box::new(Expr::Lit(ScalarLit::F32Bits(0.0f32.to_bits()))),
+                body: Box::new(Expr::Seq {
+                    stmts: vec![Expr::ForRange {
+                        var: "i".to_owned(),
+                        ty: Type::U32,
+                        start: Box::new(Expr::Lit(ScalarLit::U32(0))),
+                        end: Box::new(Expr::Ref("n".to_owned())),
+                        step: None,
+                        unroll: None,
+                        invariant: None,
+                        decreases: None,
+                        body: Box::new(loop_body),
+                    }],
+                    tail: Some(Box::new(Expr::Ref("acc".to_owned()))),
+                }),
+            },
+        });
+
+        let a_i = Expr::IndexGet {
+            base: Box::new(Expr::Ref("a".to_owned())),
+            index: Box::new(Expr::Ref("i".to_owned())),
+            elem_type: Type::F32,
+        };
+        let b_i = Expr::IndexGet {
+            base: Box::new(Expr::Ref("b".to_owned())),
+            index: Box::new(Expr::Ref("i".to_owned())),
+            elem_type: Type::F32,
+        };
+        let mul_direct = Expr::ScalarAlu {
+            op: "fmul".to_owned(),
+            ty: Type::F32,
+            args: vec![a_i.clone(), b_i.clone()],
+            overflow: None,
+            rounding: None,
+        };
+        let mul_std = Expr::ScalarAlu {
+            op: "mul".to_owned(),
+            ty: Type::F32,
+            args: vec![a_i.clone(), b_i.clone()],
+            overflow: None,
+            rounding: None,
+        };
+
+        // 1. Canonical fadd(acc, fmul(a[i], b[i]))
+        let body_fadd_acc_lhs = Expr::SetMut {
+            target: "acc".to_owned(),
+            field: None,
+            index: None,
+            val: Box::new(Expr::ScalarAlu {
+                op: "fadd".to_owned(),
+                ty: Type::F32,
+                args: vec![Expr::Ref("acc".to_owned()), mul_direct.clone()],
+                overflow: None,
+                rounding: None,
+            }),
+            body: Box::new(Expr::Unit),
+        };
+
+        // 1b. Canonical add(acc, mul(a[i], b[i])) (supported by scalar emitter too)
+        let body_add_acc_lhs = Expr::SetMut {
+            target: "acc".to_owned(),
+            field: None,
+            index: None,
+            val: Box::new(Expr::ScalarAlu {
+                op: "add".to_owned(),
+                ty: Type::F32,
+                args: vec![Expr::Ref("acc".to_owned()), mul_std],
+                overflow: None,
+                rounding: None,
+            }),
+            body: Box::new(Expr::Unit),
+        };
+
+        // 2. Commuted fadd(fmul(a[i], b[i]), acc)
+        let body_fadd_acc_rhs = Expr::SetMut {
+            target: "acc".to_owned(),
+            field: None,
+            index: None,
+            val: Box::new(Expr::ScalarAlu {
+                op: "fadd".to_owned(),
+                ty: Type::F32,
+                args: vec![mul_direct.clone(), Expr::Ref("acc".to_owned())],
+                overflow: None,
+                rounding: None,
+            }),
+            body: Box::new(Expr::Unit),
+        };
+
+        // 3. Optional immutable let p:f32 = fmul(a[i], b[i]); set acc = fadd(acc, p);
+        let body_let_prod = Expr::Let {
+            name: "p".to_owned(),
+            is_mut: false,
+            ty: Type::F32,
+            val: Box::new(mul_direct),
+            body: Box::new(Expr::SetMut {
+                target: "acc".to_owned(),
+                field: None,
+                index: None,
+                val: Box::new(Expr::ScalarAlu {
+                    op: "fadd".to_owned(),
+                    ty: Type::F32,
+                    args: vec![Expr::Ref("acc".to_owned()), Expr::Ref("p".to_owned())],
+                    overflow: None,
+                    rounding: None,
+                }),
+                body: Box::new(Expr::Unit),
+            }),
+        };
+
+        // 4. let ai = a[i]; let bi = b[i]; set acc = fma(ai, bi, acc);
+        let body_fma_lets = Expr::Let {
+            name: "ai".to_owned(),
+            is_mut: false,
+            ty: Type::F32,
+            val: Box::new(a_i),
+            body: Box::new(Expr::Let {
+                name: "bi".to_owned(),
+                is_mut: false,
+                ty: Type::F32,
+                val: Box::new(b_i),
+                body: Box::new(Expr::SetMut {
+                    target: "acc".to_owned(),
+                    field: None,
+                    index: None,
+                    val: Box::new(Expr::ScalarAlu {
+                        op: "fma".to_owned(),
+                        ty: Type::F32,
+                        args: vec![
+                            Expr::Ref("ai".to_owned()),
+                            Expr::Ref("bi".to_owned()),
+                            Expr::Ref("acc".to_owned()),
+                        ],
+                        overflow: None,
+                        rounding: Some("rn".to_owned()),
+                    }),
+                    body: Box::new(Expr::Unit),
+                }),
+            }),
+        };
+
+        let mut opts_t1 = CodegenOptions {
+            default_tier: CodegenTier::Tier1SmtProved,
+            ..CodegenOptions::default()
+        };
+        opts_t1
+            .node_tiers
+            .insert("dot.t2_reassoc".to_owned(), CodegenTier::Tier2FuzzSanitized);
+
+        // Tier-1 @fp(reassociative) auto-vectorizes across all canonical forms.
+        let cpp_t1_reassoc = emit_cpp23_with_options(
+            &[
+                make_dot_fn("dot.t1_fadd_lhs", "reassociative", body_fadd_acc_lhs),
+                make_dot_fn("dot.t1_add_lhs", "reassociative", body_add_acc_lhs.clone()),
+                make_dot_fn("dot.t1_fadd_rhs", "reassociative", body_fadd_acc_rhs),
+                make_dot_fn("dot.t1_let_prod", "reassociative", body_let_prod),
+                make_dot_fn("dot.t1_fma_lets", "reassociative", body_fma_lets.clone()),
+            ],
+            "dot_t1.aion",
+            &opts_t1,
+        )
+        .expect("emit succeeds");
+        assert!(cpp_t1_reassoc.contains("#include \"aion_rt_helpers.hpp\""));
+        assert_eq!(cpp_t1_reassoc.matches("aion_rt::vfma(").count(), 5);
+        assert_eq!(cpp_t1_reassoc.matches("aion_rt::vreduce_add(").count(), 5);
+        assert_eq!(cpp_t1_reassoc.matches("aion_rt::vload<false, 16>(").count(), 10);
+        assert!(cpp_t1_reassoc.contains("aion_rt::vsplat<float, 16>(0.0f)"));
+        assert!(cpp_t1_reassoc.contains("if (a.ptr == nullptr || b.ptr == nullptr || __aion_dot_en_sz_0 > a.len || __aion_dot_en_sz_0 > b.len) { __builtin_trap(); }"));
+        assert!(cpp_t1_reassoc.contains("for (; __aion_dot_en_sz_0 - __aion_dot_i_0 >= 16u; __aion_dot_i_0 += 16u)"));
+        assert!(cpp_t1_reassoc.contains("acc = acc + a.ptr[__aion_dot_i_0] * b.ptr[__aion_dot_i_0];"));
+
+        // Mixed module: Tier-1 @fp(reassociative) followed by Tier-1 @fp(strict) must NOT leak fp.
+        let cpp_mixed = emit_cpp23_with_options(
+            &[
+                make_dot_fn("dot.t1_reassoc", "reassociative", body_fma_lets.clone()),
+                make_dot_fn("dot.t1_strict", "strict", body_fma_lets.clone()),
+                make_dot_fn("dot.t2_reassoc", "reassociative", body_fma_lets),
+            ],
+            "dot_mixed.aion",
+            &opts_t1,
+        )
+        .expect("emit succeeds");
+        assert_eq!(cpp_mixed.matches("aion_rt::vfma(").count(), 1);
+        assert_eq!(cpp_mixed.matches("aion_rt::vreduce_add(").count(), 1);
+        assert_eq!(cpp_mixed.matches("aion_rt::vload<false, 16>(").count(), 2);
+
+        // Tier-1 @fp(strict) alone keeps exact scalar loop (NO vreduce_add).
+        let cpp_t1_strict = emit_cpp23_with_options(
+            &[make_dot_fn("dot.strict", "strict", body_add_acc_lhs.clone())],
+            "dot_strict.aion",
+            &CodegenOptions {
+                default_tier: CodegenTier::Tier1SmtProved,
+                ..CodegenOptions::default()
+            },
+        )
+        .expect("emit succeeds");
+        assert!(!cpp_t1_strict.contains("aion_rt::vreduce_add"));
+        assert!(!cpp_t1_strict.contains("aion_rt::vfma"));
+        assert!(!cpp_t1_strict.contains("aion_rt::vload<false, 16>"));
+
+        // Tier-2 @fp(reassociative) keeps exact scalar loop (NO vreduce_add).
+        let cpp_t2_reassoc = emit_cpp23_with_options(
+            &[make_dot_fn("dot.t2", "reassociative", body_add_acc_lhs)],
+            "dot_t2.aion",
+            &CodegenOptions {
+                default_tier: CodegenTier::Tier2FuzzSanitized,
+                ..CodegenOptions::default()
+            },
+        )
+        .expect("emit succeeds");
+        assert!(!cpp_t2_reassoc.contains("aion_rt::vreduce_add"));
+        assert!(!cpp_t2_reassoc.contains("aion_rt::vfma"));
+        assert!(!cpp_t2_reassoc.contains("aion_rt::vload<false, 16>"));
     }
 }
