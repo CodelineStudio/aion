@@ -993,9 +993,8 @@ impl Parser {
         let provenance = attrs.provenance.ok_or_else(|| {
             self.err("MISSING_ATTR", "missing required @provenance", "add_provenance_attr")
         })?;
-        let effects = attrs.effects.ok_or_else(|| {
-            self.err("MISSING_ATTR", "missing required @effects", "add_effects_attr")
-        })?;
+        // Non-callable type declarations default to @effects(pure) if omitted.
+        let effects = attrs.effects.unwrap_or_else(|| vec!["pure".to_owned()]);
         if effects != ["pure"] {
             return Err(self.err(
                 "INVALID_EFFECTS",
@@ -1088,9 +1087,8 @@ impl Parser {
         let provenance = attrs.provenance.ok_or_else(|| {
             self.err("MISSING_ATTR", "missing required @provenance", "add_provenance_attr")
         })?;
-        let effects = attrs.effects.ok_or_else(|| {
-            self.err("MISSING_ATTR", "missing required @effects", "add_effects_attr")
-        })?;
+        // Non-callable type declarations default to @effects(pure) if omitted.
+        let effects = attrs.effects.unwrap_or_else(|| vec!["pure".to_owned()]);
         if effects != ["pure"] {
             return Err(self.err(
                 "INVALID_EFFECTS",

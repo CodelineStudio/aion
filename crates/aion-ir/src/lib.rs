@@ -1091,4 +1091,47 @@ fn t.bad()->out:Vec<i32,4>{
             "EFFECT_VIOLATION"
         );
     }
+
+    #[test]
+    fn type_decls_default_to_pure_effects() {
+        let src = "\
+@epoch(1)
+@intent(\"Point without explicit @effects\")
+@provenance(human,1,t)
+struct geo.Pt align(8){
+  x:f32,
+  y:f32,
+}
+
+@epoch(1)
+@intent(\"State without explicit @effects\")
+@provenance(human,1,t)
+enum ab.State:u8{
+  Idle=0,
+  Running(u32)=1,
+  Fault(i32)=2,
+}
+";
+        let nodes = parse_aion_module(src).expect("type decls default to pure");
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].effects(), &["pure"]);
+        assert_eq!(nodes[1].effects(), &["pure"]);
+        let formatted = format_aion_module(&nodes);
+        assert!(formatted.contains("@effects(pure)"));
+        assert_eq!(parse_aion_module(&formatted).unwrap(), nodes);
+
+        let bad = "\
+@epoch(1)
+@intent(\"Invalid impure enum\")
+@provenance(human,1,t)
+@effects(io.fs)
+enum ab.Bad:u8{
+  A=0,
+}
+";
+        assert_eq!(
+            parse_aion_module(bad).unwrap_err().error_code,
+            "INVALID_EFFECTS"
+        );
+    }
 }
