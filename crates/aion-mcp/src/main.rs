@@ -95,6 +95,39 @@ fn run() -> Result<(), CliError> {
             }
             Ok(())
         }
+        "validate-b2" => {
+            let file = require_arg(&args, 1, "usage: aion validate-b2 <file.jsonl>")?;
+            let src =
+                fs::read_to_string(file).map_err(|e| format!("failed to read {file}: {e}"))?;
+            let mut count = 0usize;
+            for (idx, line) in src.lines().enumerate() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let val: serde_json::Value = serde_json::from_str(line)
+                    .map_err(|e| format!("line {}: invalid JSON: {e}", idx + 1))?;
+                mcp::validate_b2_obj(&val)
+                    .map_err(|e| format!("line {}: invalid B2-obj: {e}", idx + 1))?;
+                count += 1;
+            }
+            println!("{{\"ok\":true,\"validated_nodes\":{count}}}");
+            Ok(())
+        }
+        "spirv-check" => {
+            let file = require_arg(&args, 1, "usage: aion spirv-check <file.aion>")?;
+            let nodes = load_module(file)?;
+            let summary =
+                aion_codegen_accel::validate_slang_spirv(&nodes, file, Path::new(DEFAULT_GPU_DIR))?;
+            println!("{summary}");
+            Ok(())
+        }
+        "probe" => {
+            let profile = aion_runtime::probe_silicon();
+            let json = serde_json::to_string_pretty(&profile)
+                .map_err(|e| format!("failed to serialize silicon profile: {e}"))?;
+            println!("{json}");
+            Ok(())
+        }
         "schema" => {
             let schema = mcp::b2_obj_json_schema();
             let json = serde_json::to_string_pretty(&schema)
@@ -465,8 +498,11 @@ fn print_usage() {
     eprintln!("  aion fmt <file.aion>");
     eprintln!("  aion hash <file.aion>");
     eprintln!("  aion b2 <file.aion>");
+    eprintln!("  aion validate-b2 <file.jsonl>");
     eprintln!("  aion schema");
     eprintln!("  aion mcp");
+    eprintln!("  aion probe");
+    eprintln!("  aion spirv-check <file.aion>");
     eprintln!("  aion view <file.aion> --lang=cpp23|rust|cuda|slang [--tier=1|2]");
     eprintln!("  aion gpu-check <file.aion> [--mem-cap-mb=1536]");
     eprintln!("  aion verify <file.aion> [--esbmc-timeout-ms=N] [--no-fuzz] [--no-esbmc] [--no-shadow] [--json]");

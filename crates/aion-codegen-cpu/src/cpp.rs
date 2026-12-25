@@ -32,6 +32,8 @@ struct CppCtx<'a> {
     needs_helpers: bool,
     needs_std_io: bool,
     tmp_counter: usize,
+    div_u_vars: BTreeMap<String, u64>,
+    proved_mul_vars: BTreeMap<String, u64>,
 }
 
 impl<'a> CppCtx<'a> {
@@ -100,6 +102,8 @@ impl<'a> CppCtx<'a> {
             needs_helpers,
             needs_std_io,
             tmp_counter: 0,
+            div_u_vars: BTreeMap::new(),
+            proved_mul_vars: BTreeMap::new(),
         }
     }
 
@@ -906,6 +910,8 @@ fn emit_fn_node(
     line: usize,
 ) -> Result<(), AionDiagnostic> {
     let tier = ctx.opts.tier_for(&f.id);
+    ctx.div_u_vars.clear();
+    ctx.proved_mul_vars.clear();
     let sig = format_fn_signature(f);
     let is_unit = f.output.ty == Type::Unit;
     let has_loop = contains_loop(&f.body);
@@ -1038,6 +1044,13 @@ fn emit_stmt(
                     out,
                     "{pad}[[maybe_unused]] {mut_kw}{ty_cpp} {var_name} = {val_cpp};"
                 );
+                if !*is_mut && is_unsigned_int_type(ty) {
+                    if let Some(k) = match_div_u_const(val) {
+                        ctx.div_u_vars.insert(name.clone(), k);
+                    }
+                } else {
+                    ctx.div_u_vars.remove(name);
+                }
                 env.push((name.clone(), ty.clone()));
             }
             if !matches!(body.as_ref(), Expr::Unit) {
@@ -1380,6 +1393,20 @@ fn emit_for_range_stmt(
         );
     }
 
+    let proved_k = if step.is_none() && is_unsigned_int_type(ty) {
+        if let Expr::Ref(end_name) = end {
+            if matches_uint_zero(start) {
+                ctx.div_u_vars.get(end_name).copied()
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let prev_proved = proved_k.and_then(|k| ctx.proved_mul_vars.insert(var.to_owned(), k));
     env.push((var.to_owned(), ty.clone()));
     emit_stmt(
         ctx,
@@ -1394,6 +1421,13 @@ fn emit_for_range_stmt(
         env,
     )?;
     env.pop();
+    if proved_k.is_some() {
+        if let Some(old_k) = prev_proved {
+            ctx.proved_mul_vars.insert(var.to_owned(), old_k);
+        } else {
+            ctx.proved_mul_vars.remove(var);
+        }
+    }
 
     let _ = writeln!(out, "{inner_pad}}}");
     let _ = writeln!(out, "{pad}}}");
@@ -1914,6 +1948,44 @@ fn emit_expr(
     }
 }
 
+fn uint_const_val(expr: &Expr) -> Option<u64> {
+    match expr {
+        Expr::Lit(ScalarLit::U8(v)) => Some(*v as u64),
+        Expr::Lit(ScalarLit::U16(v)) => Some(*v as u64),
+        Expr::Lit(ScalarLit::U32(v)) => Some(*v as u64),
+        Expr::Lit(ScalarLit::U64(v)) => Some(*v),
+        _ => None,
+    }
+}
+
+fn matches_uint_zero(expr: &Expr) -> bool {
+    uint_const_val(expr) == Some(0)
+}
+
+fn match_div_u_const(expr: &Expr) -> Option<u64> {
+    if let Expr::ScalarAlu { op, ty, args, .. } = expr {
+        if op == "div_u" && is_unsigned_int_type(ty) && args.len() == 2 {
+            let k = uint_const_val(&args[1])?;
+            if k >= 2 {
+                return Some(k);
+            }
+        }
+    }
+    None
+}
+
+fn is_proved_nonoverflow_mul(ctx: &CppCtx<'_>, a: &Expr, b: &Expr) -> bool {
+    let check = |var_expr: &Expr, const_expr: &Expr| -> bool {
+        if let (Expr::Ref(name), Some(k)) = (var_expr, uint_const_val(const_expr)) {
+            if let Some(bound_k) = ctx.proved_mul_vars.get(name) {
+                return k <= *bound_k;
+            }
+        }
+        false
+    };
+    check(a, b) || check(b, a)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_scalar_alu(
     ctx: &mut CppCtx<'_>,
@@ -1960,6 +2032,14 @@ fn emit_scalar_alu(
                     let a0 = cast_if_needed(&rendered[0], arg_tys[0].as_ref().map(cpp_type).as_deref(), u);
                     let a1 = cast_if_needed(&rendered[1], arg_tys[1].as_ref().map(cpp_type).as_deref(), u);
                     Ok(cast_if_needed(&format!("(({a0}) {sym} ({a1}))"), Some(u), &t))
+                } else if op == "mul"
+                    && is_unsigned_int_type(ty)
+                    && is_proved_nonoverflow_mul(ctx, &args[0], &args[1])
+                {
+                    // Mathematically overflow-free: 0 <= i < floor(n / K) => 0 <= i * K < n <= T::MAX.
+                    let a0 = cast_if_needed(&rendered[0], arg_tys[0].as_ref().map(cpp_type).as_deref(), &t);
+                    let a1 = cast_if_needed(&rendered[1], arg_tys[1].as_ref().map(cpp_type).as_deref(), &t);
+                    Ok(format!("static_cast<{t}>(({a0}) * ({a1}))"))
                 } else {
                     let a0 = cast_if_needed(&rendered[0], arg_tys[0].as_ref().map(cpp_type).as_deref(), &t);
                     let a1 = cast_if_needed(&rendered[1], arg_tys[1].as_ref().map(cpp_type).as_deref(), &t);
@@ -1991,11 +2071,15 @@ fn emit_scalar_alu(
             let u = unsigned_equiv_type(ty);
             let a0 = cast_if_needed(&rendered[0], arg_tys[0].as_ref().map(cpp_type).as_deref(), u);
             let a1 = cast_if_needed(&rendered[1], arg_tys[1].as_ref().map(cpp_type).as_deref(), u);
-            Ok(cast_if_needed(
-                &format!("aion_rt::trap_div_u<{u}>({a0}, {a1})"),
-                Some(u),
-                &t,
-            ))
+            if uint_const_val(&args[1]).is_some_and(|k| k >= 1) {
+                Ok(cast_if_needed(&format!("({a0} / {a1})"), Some(u), &t))
+            } else {
+                Ok(cast_if_needed(
+                    &format!("aion_rt::trap_div_u<{u}>({a0}, {a1})"),
+                    Some(u),
+                    &t,
+                ))
+            }
         }
         "rem_s" => {
             check_arity(2)?;

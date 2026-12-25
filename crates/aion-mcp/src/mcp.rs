@@ -1242,6 +1242,18 @@ fn list_tools() -> Value {
             }
         },
         {
+            "name": "aion_validate_b2",
+            "description": "Strictly validate a canonical B2-obj JSON AST object against the Draft 2020-12 schema rules.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["node"],
+                "properties": {
+                    "node": { "type": "object" }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "aion_emit_view",
             "description": "Project .aion source text into cpp23, rust, cuda, or slang view source.",
             "inputSchema": {
@@ -1273,6 +1285,7 @@ fn handle_tools_call(req_id: Value, params: &Value) -> Value {
         "aion_parse_and_hash" => tool_parse_and_hash(args),
         "aion_verify_node" => tool_verify_node(args),
         "aion_apply_specialist_edit" => tool_apply_specialist_edit(args),
+        "aion_validate_b2" => tool_validate_b2(args),
         "aion_emit_view" => tool_emit_view(args),
         other => {
             return jsonrpc_error(req_id, -32602, &format!("unknown tool: {other}"));
@@ -1428,6 +1441,15 @@ fn enforce_module_specialist_lock(
         verify_specialist_lock(old_node, new_node).map_err(|d| d.to_json_capped())?;
     }
     Ok(())
+}
+
+fn tool_validate_b2(args: &Value) -> Result<String, String> {
+    let node = args
+        .get("node")
+        .ok_or_else(|| "missing object argument 'node'".to_owned())?;
+    validate_b2_obj(node)?;
+    Ok(serde_json::to_string(&json!({ "ok": true }))
+        .map_err(|e| format!("serialize error: {e}"))?)
 }
 
 fn tool_emit_view(args: &Value) -> Result<String, String> {
