@@ -16,9 +16,9 @@
 | `T08` | 8 | `docs/research/02_esbmc_compositional_benchmarks.md` | research | minor | spec:green |
 | `T09` | 9 | `docs/brainstorms/01_silicon_variants_and_residency.md` | brainstorm | minor | spec:green |
 | `T10` | 10 | `docs/rfcs/RFC-001_canonical_ast_and_containers.md` | rfc | major | spec:green |
-| `T11` | 11 | `docs/rfcs/RFC-002_memory_model_and_shadow_borrow.md` | rfc | major | awaiting:/approve |
+| `T11` | 11 | `docs/rfcs/RFC-002_memory_model_and_shadow_borrow.md` | rfc | major | spec:green |
 | `T12` | 12 | `docs/rfcs/RFC-003_verification_calculus_and_effects.md` | rfc | major | pending |
-| `T13` | 13 | `docs/rfcs/RFC-004_projections_and_advisory_diffs.md` | rfc | major | awaiting:/approve |
+| `T13` | 13 | `docs/rfcs/RFC-004_projections_and_advisory_diffs.md` | rfc | major | spec:green |
 | `T14` | 14 | `docs/rfcs/RFC-005_mcp_roles_and_diagnostics.md` | rfc | minor | pending |
 | `T15` | 15 | `docs/rfcs/RFC-006_cpp_bridge_and_assimilation.md` | rfc | major | pending |
 | `T16` | 16 | `docs/rfcs/RFC-007_silicon_capsules_and_heterogeneous_routing.md` | rfc | major | pending |
@@ -35,9 +35,9 @@
 | `T27` | 27 | `docs/research/03_canonical_braced_and_tuple_codec.md` | research | minor | spec:green |
 | `T28` | 28 | `docs/rfcs/RFC-011_c1t_cc_codec_and_safety_syntax.md` | rfc | major | spec:green |
 | `T29` | 29 | `docs/research/04_syntax_safety_and_missing_constructs.md` | research | minor | spec:green |
-| `#30` | 30 | `docs/rfcs/RFC-012_const_tables_and_unit_newtypes.md` | rfc | major | awaiting:/approve |
-| `#31` | 31 | `docs/rfcs/RFC-013_control_flow_return_try_and_loop_proofs.md` | rfc | major | awaiting:/approve |
-| `#32` | 32 | `docs/rfcs/RFC-014_boot_gate_route_transcode_and_migrate.md` | rfc | major | awaiting:/approve |
+| `#30` | 30 | `docs/rfcs/RFC-012_const_tables_and_unit_newtypes.md` | rfc | major | spec:green |
+| `#31` | 31 | `docs/rfcs/RFC-013_control_flow_return_try_and_loop_proofs.md` | rfc | major | spec:green |
+| `#32` | 32 | `docs/rfcs/RFC-014_boot_gate_route_transcode_and_migrate.md` | rfc | major | spec:green |
 | `#33` | 33 | `docs/specs/SPEC-RING-DMA-ABI.md` | spec | minor | spec:green |
 | `#34` | 34 | `docs/specs/SPEC-HYBRID-REPLAY-TAPE.md` | spec | minor | spec:green |
 | `#35` | 35 | `docs/specs/SPEC-FLIGHT-RECORDER.md` | spec | minor | spec:green |
