@@ -628,8 +628,8 @@ fn emit_cpp_type_fuzz_helpers(out: &mut String, decl: TypeDeclRef<'_>) -> Option
             out.push_str(&format!("    {mname} __v{{}};\n"));
             for (idx, f) in s.fields.iter().enumerate() {
                 let pexpr = format!("(param_idx + {idx}u)");
-                let gen = fuzz_gen_expr(&f.ty, &pexpr, 0)?;
-                out.push_str(&format!("    __v.{} = {gen};\n", mangle_var(&f.name)));
+                let gen_expr = fuzz_gen_expr(&f.ty, &pexpr, 0)?;
+                out.push_str(&format!("    __v.{} = {gen_expr};\n", mangle_var(&f.name)));
             }
             out.push_str("    return __v;\n}\n\n");
 
@@ -667,9 +667,9 @@ fn emit_cpp_type_fuzz_helpers(out: &mut String, decl: TypeDeclRef<'_>) -> Option
                 ));
                 if let Some(pl_ty) = &v.payload {
                     let pexpr = format!("(param_idx + {}u)", idx + 1);
-                    let gen = fuzz_gen_expr(pl_ty, &pexpr, 0)?;
+                    let gen_expr = fuzz_gen_expr(pl_ty, &pexpr, 0)?;
                     out.push_str(&format!(
-                        "            __v.payload_{} = {gen};\n",
+                        "            __v.payload_{} = {gen_expr};\n",
                         mangle_var(&v.name)
                     ));
                 }

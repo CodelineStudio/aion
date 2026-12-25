@@ -1667,32 +1667,45 @@ pub fn decode_b2_obj(val: &serde_json::Value) -> Result<TopNode, AionDiagnostic>
                     return Err(b2_diag("B2_INVALID_FIELD", &id, "df", "expected_null_df"));
                 }
             }
+            let abi = b2_req_str(obj, "ab", &id)?;
+            let lib_id = b2_req_str(obj, "li", &id)?;
+            let semver = b2_req_str(obj, "sv", &id)?;
+            let symbol = b2_req_str(obj, "sy", &id)?;
+            let trampoline = b2_req_str(obj, "tr", &id)?;
+            let mxcsr_guard = b2_req_bool(obj, "mx", &id)?;
+            let vzeroupper = b2_req_bool(obj, "vz", &id)?;
+            let inputs = decode_params_b2(obj, "ps", &id)?;
+            let output = decode_param_b2(b2_req(obj, "o", &id)?, &id)?;
             Ok(TopNode::ExternCpp(ExternCppNode {
                 lang_epoch,
                 id,
                 intent,
                 provenance,
                 effects,
-                abi: b2_req_str(obj, "ab", &id)?,
-                lib_id: b2_req_str(obj, "li", &id)?,
-                semver: b2_req_str(obj, "sv", &id)?,
-                symbol: b2_req_str(obj, "sy", &id)?,
-                trampoline: b2_req_str(obj, "tr", &id)?,
-                mxcsr_guard: b2_req_bool(obj, "mx", &id)?,
-                vzeroupper: b2_req_bool(obj, "vz", &id)?,
-                inputs: decode_params_b2(obj, "ps", &id)?,
-                output: decode_param_b2(b2_req(obj, "o", &id)?, &id)?,
+                abi,
+                lib_id,
+                semver,
+                symbol,
+                trampoline,
+                mxcsr_guard,
+                vzeroupper,
+                inputs,
+                output,
             }))
         }
-        "St" => Ok(TopNode::Struct(StructDecl {
-            lang_epoch,
-            id,
-            intent,
-            provenance,
-            effects,
-            align: b2_req_u32(obj, "al", &id)?,
-            fields: decode_params_b2(obj, "fs", &id)?,
-        })),
+        "St" => {
+            let align = b2_req_u32(obj, "al", &id)?;
+            let fields = decode_params_b2(obj, "fs", &id)?;
+            Ok(TopNode::Struct(StructDecl {
+                lang_epoch,
+                id,
+                intent,
+                provenance,
+                effects,
+                align,
+                fields,
+            }))
+        }
         "En" => {
             let tag_type = b2_req_type(obj, "tt", &id, 0)?;
             let exhaustive = b2_req_bool(obj, "ex", &id)?;
@@ -1725,6 +1738,8 @@ pub fn decode_b2_obj(val: &serde_json::Value) -> Result<TopNode, AionDiagnostic>
         )),
     }
 }
+
+fn encode_pattern_b2(pat: &Pattern) -> serde_json::Value {
     match pat {
         Pattern::Wild => serde_json::json!({"k": "W"}),
         Pattern::Bind(name) => serde_json::json!({"k": "B", "n": name}),

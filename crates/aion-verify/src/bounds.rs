@@ -78,6 +78,8 @@ impl BoundEnv {
         self.mul_k_defs.retain(|k, (v, _, _)| k != name && v != name);
         self.const_defs.remove(name);
         self.aliases.retain(|k, v| k != name && v != name);
+        self.slice_vars.remove(name);
+        self.slice_aliases.retain(|k, v| k != name && v != name);
     }
 
     fn expr_unsigned_bits(&self, expr: &Expr) -> Option<u32> {
@@ -513,8 +515,20 @@ fn as_unsigned_lit(expr: &Expr) -> Option<u64> {
 
 fn term_mentions_var(term: &IntTerm, name: &str) -> bool {
     match term {
-        IntTerm::Var(v) => v == name,
-        IntTerm::Const(_) | IntTerm::SliceLen(_) => false,
+        IntTerm::Var(v) | IntTerm::SliceLen(v) => v == name,
+        IntTerm::Const(_) => false,
+    }
+}
+
+fn invalidate_pattern_binds(pat: &aion_ir::Pattern, env: &mut BoundEnv) {
+    match pat {
+        aion_ir::Pattern::Wild | aion_ir::Pattern::Lit(_) => {}
+        aion_ir::Pattern::Bind(name) => env.invalidate_var(name),
+        aion_ir::Pattern::Enum { payload, .. } => {
+            if let Some(inner) = payload {
+                invalidate_pattern_binds(inner, env);
+            }
+        }
     }
 }
 
@@ -925,6 +939,7 @@ fn check_expr(expr: &Expr, env: &mut BoundEnv, accesses: &mut usize) -> bool {
             let mut assigned = BTreeSet::new();
             for arm in arms {
                 let mut arm_env = env.clone();
+                invalidate_pattern_binds(&arm.pat, &mut arm_env);
                 if !check_expr(&arm.body, &mut arm_env, accesses) {
                     return false;
                 }
