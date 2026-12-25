@@ -48,6 +48,9 @@
 | `#41` | 41 | `docs/specs/SPEC-EFFECT-CAP-TAPE.md` | spec | minor | spec:green |
 | `#42` | 42 | `docs/specs/INFRA-002_windows_macos_cross_dll_ci.md` | spec | minor | spec:green |
 | `#43` | 43 | `docs/specs/SPEC-ABI-SIGN-TRUST.md` | spec | minor | spec:green |
+| `#44` | 44 | `docs/specs/SPEC-SLANG-CAPSULE-ABI.md` | spec | minor | pending |
+| `#45` | 45 | `docs/specs/SPEC-BOOT-PROBE-CALIB.md` | spec | minor | pending |
+| `#46` | 46 | `docs/specs/SPEC-CPP-SHIM-GEN.md` | spec | minor | pending |
 
 ## Milestone Epics
 - `T01` (#1): [Epic] v0.1.0 — Canonical Graph Core, Dual C++23/Rust Emitter & Role-Isolated MCP
