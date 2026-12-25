@@ -1,7 +1,7 @@
-# AION Benchmarks — v1.0 Preview (Waves 1–14)
+# AION Benchmarks — v1.0 Preview (Waves 1–15)
 
-**Scope:** Honest empirical snapshot through Wave 14 (`HEAD` `060adb9`, **`99/99` tests PASS**, zero warnings).
-**Sources:** `docs/ROADMAP.md`, `CHANGELOG.md`, and `tools/benchmarks/*.py` (live Wave 4–14 runs; no extrapolated figures).
+**Scope:** Honest empirical snapshot through Wave 15 (`HEAD` `3f4b6bb`, **`101/101` tests PASS**, zero warnings).
+**Sources:** `docs/ROADMAP.md`, `CHANGELOG.md`, and `tools/benchmarks/*.py` (live Wave 4–15 runs; no extrapolated figures).
 **License:** `Apache-2.0 WITH LLVM-exception` | **Status:** Pre-`v1.0.0` preview (`v0.1`, `v0.2`, and `v0.4` GPU/JIT/CPU gates green).
 
 ---
@@ -28,10 +28,10 @@
 | :--- | :--- | :--- | :--- |
 | `vec.dot_f32_avx512` (`AVX-512` dot) | 4 | **`180.0 ns`** vs C++23 **`194.4 ns`** | Proved loop-index `AVX-512` codegen |
 | `crc32c_codec.aion` (framed CRC32C) | 5 | **`1M`** diff fuzz runs, **`4/4`** receipts | `ASan`/`UBSan` slice harness |
-| `lz4_scalar_clean.aion` — `repetitive_log` (`64 KiB`) | 14 | **`4,927.6 MB/s`** | Pure zero-SIMD scalar; auto byte-copy `std::memmove` beats Wave 9 SIMD |
-| `lz4_scalar_clean.aion` — `json_text` (`64 KiB`) | 14 | **`2,709.5 MB/s`** | Pure zero-SIMD scalar; beats Wave 9 SIMD |
-| `lz4_scalar_clean.aion` — `mixed_telemetry` (`64 KiB`) | 14 | **`3,021.0 MB/s`** | Pure zero-SIMD scalar; beats Wave 9 SIMD |
-| `lz4_scalar_clean.aion` — `incompressible` (`64 KiB`) | 14 | **`48,217.1 MB/s`** (**`79.1%`** of `liblz4`) | Pure zero-SIMD scalar bulk copy passthrough (`060adb9`) |
+| `lz4_scalar_clean.aion` — `repetitive_log` (`64 KiB`) | 15 | **`4,876.9 MB/s`** | Honest revert to `std::memmove` + `std::memset(offset==1)` (`3f4b6bb`, `+8.7%..+31.4%` vs branch tree) |
+| `lz4_scalar_clean.aion` — `json_text` (`64 KiB`) | 15 | **`2,544.3 MB/s`** | Wave 15 `std::memmove` + `std::memset(offset==1)` |
+| `lz4_scalar_clean.aion` — `mixed_telemetry` (`64 KiB`) | 15 | **`2,993.8 MB/s`** | Wave 15 `std::memmove` + `std::memset(offset==1)` |
+| `lz4_scalar_clean.aion` — `incompressible` (`64 KiB`) | 15 | **`48,789.9 MB/s`** (**`83.2%`** of `liblz4`) | Bulk copy passthrough (`3f4b6bb`); Wave 14 (`060adb9`): `4,927.6`/`2,709.5`/`3,021.0`/`48,217.1` (`79.1%`) |
 | `lz4_decode.aion` v2 — `repetitive_log` (`64 KiB`) | 9 | **`4,005.5 MB/s`** | Hand-written SIMD baseline (`memcpy` `vload`/`vstore`, 8B/4B) |
 | `lz4_decode.aion` v2 — `json_text` (`64 KiB`) | 9 | **`2,480.5 MB/s`** | Realistic JSON payload class |
 | `lz4_decode.aion` v2 — `mixed_telemetry` (`64 KiB`) | 9 | **`2,511.1 MB/s`** | Realistic mixed telemetry payload class |
@@ -55,7 +55,7 @@
 | Cross-ISA ARM64 parity (`qemu-aarch64`) | `v0.4` (`T04`) | 9 | **`0-ULP`** bit-exact | Enforced `-ffp-contract=off` |
 | `mix.rs` loader hardening | `v0.1` (`T01`) | 5 / 8 | **PASS** | `O_NOFOLLOW`, `deny_unknown_fields`, traversal/symlink rejection |
 | `AoSoA8↔AoSoA16` live hot-swap | `v0.5` (`T05`) | 10 | **PASS** (zero-`unsafe` Rust) | `AoSoAState` migration + `EpochSwapController` |
-| Full workspace test suite | Waves 1–14 | 14 | **`99 / 99`** PASS | Zero compiler warnings (`060adb9`, incl. `aion run --trace`, `aion upgrade`, `--effect`, `aion_cpp_io.hpp`) |
+| Full workspace test suite | Waves 1–15 | 15 | **`101 / 101`** PASS | Zero compiler warnings (`3f4b6bb`, incl. Rust `copy_from_slice`/`copy_within`/`.fill()`, `minimodel-compile`, `std::memset(offset==1)`) |
 
 *Seeded bug categories (`seeded_bug_audit.py`):* `whitespace_bom_crlf`, `duplicate_and_naming`, `ast_depth_and_limits`, `effect_lattice_escapes`, `b2_schema_and_contract_tamper`, `mix_manifest_security`, `loop_safety_caps`, `live_esbmc_overflow`.
 
@@ -69,6 +69,7 @@
 | `Slang` / `SPIR-V` (`slangc` → `spirv-val`) | 11 | **`1,568 B`** valid SPIR-V | `examples/wave3_simd_gpu.aion`, static validation |
 | RTX 5090 `cuda-sm120` execution | 11 | **`dot_abs_err: 0.0`**, **`clamp_max_err: 0.0`** | Enforced `AION_CUDA_TEST_MEM_CAP_MB=1536` |
 | `libzstd 1.5.5` C header import | 10 | **`19 / 66`** symbols | Incl. `ZSTD_compress`, `ZSTD_decompress` (Wave 9: `12/66` + round-trip) |
+| `IREE 3.15.0` `aion minimodel-compile` CLI | 15 | **`402.5 ms`** → **`9,037 B`** VMFB | Emits VMFB + `blake3` digest (`llvm-cpu`, `c6be86c`) |
 | `IREE 3.15.0` mini-model smoke | 9 | **`257.2 ms`** compile, **`27.7 µs`** exec, **`max_abs_err 0.0`** | Tiny `tensor<4xf32>` `2*x + 1` on `llvm-cpu` (see Caveats) |
 
 ---
@@ -107,7 +108,7 @@ python3 tools/benchmarks/iree_minimodel_check.py --target-backend llvm-cpu --dri
 
 ## 4. Honest Gaps & Caveats
 
-- **Realistic LZ4 throughput is NOT `93%` of `liblz4`:** In Wave 14 (`060adb9`), pure zero-SIMD `examples/lz4_scalar_clean.aion` beat hand-written SIMD on all 4 realistic `64 KiB` payloads (`repetitive_log` **`4,927.6 MB/s`**, `json_text` **`2,709.5 MB/s`**, `mixed_telemetry` **`3,021.0 MB/s`**, `incompressible` **`48,217.1 MB/s`** = **`79.1%`** of `liblz4`). However, `48,217.1 MB/s` is incompressible copy passthrough, and the earlier **`93.1%`** (`12,622.7 MB/s`) comes solely from the highly compressible synthetic `big_clen=338` block.
+- **Realistic LZ4 throughput is NOT `93%` of `liblz4`:** In Wave 15 (`3f4b6bb`), reverting the `fast_copy_bytes` branch tree back to `std::memmove` while keeping `std::memset(offset==1)` delivered **`4,876.9`/`2,544.3`/`2,993.8`/`48,789.9 MB/s`** (**`83.2%`** of `liblz4`, `+8.7%..+31.4%` vs branch tree). However, **`48,789.9 MB/s`** is incompressible copy passthrough, and the earlier **`93.1%`** (`12,622.7 MB/s`) comes solely from the highly compressible synthetic `big_clen=338` block.
 - **`llguidance` benchmark used a byte-level vocab, not `128k` BPE:** `llguidance_b2_bench.py` measured **`2.442 µs/token`** (`p99 13.841 µs`) with a minimal `256+EOS` byte tokenizer (`_ByteLevelGTok`). Real `128k` BPE vocabularies incur larger bitmask/pre-tokenizer costs (see Phase-A `docs/research/01_token_density_and_llguidance.md`).
 - **`IREE 3.15.0` tested a tiny synthetic kernel:** `iree_minimodel_check.py` ran a 2-op `tensor<4xf32>` linear scale (`2*x + 1`) on `llvm-cpu`/`local-task` — **not** a production neural network, quantized model, or GPU/Vulkan HAL target.
 - **GPU checks are partial under WSL2:** `Slang`/`SPIR-V` (`1,568 B`) is validated statically via `spirv-val` (no native Vulkan hardware throughput claim). RTX 5090 `cuda-sm120` validates numerical equivalence under `AION_CUDA_TEST_MEM_CAP_MB=1536`, not peak multi-GB bandwidth.
