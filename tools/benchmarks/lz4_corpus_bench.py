@@ -566,6 +566,11 @@ def main() -> int:
         action="store_true",
         help="Exit non-zero if src_len == 0 return code differs between AION and liblz4",
     )
+    parser.add_argument(
+        "--example",
+        default="examples/lz4_decode.aion",
+        help="Relative or absolute path to LZ4 .aion example (default: examples/lz4_decode.aion)",
+    )
     args = parser.parse_args()
 
     repo_root = (
@@ -574,7 +579,9 @@ def main() -> int:
         else Path(__file__).resolve().parents[2]
     )
     aion_bin = find_aion_bin(args.aion_bin)
-    lz4_aion = repo_root / "examples" / "lz4_decode.aion"
+    lz4_aion = Path(args.example)
+    if not lz4_aion.is_absolute():
+        lz4_aion = repo_root / lz4_aion
     runtime_inc = repo_root / "crates" / "aion-runtime" / "c"
     if not lz4_aion.is_file():
         raise FileNotFoundError(f"missing example file: {lz4_aion}")
@@ -630,7 +637,7 @@ def main() -> int:
     report = {
         "benchmark": "lz4_corpus_bench",
         "aion_bin": aion_bin,
-        "example": "examples/lz4_decode.aion",
+        "example": args.example,
         "cxx": args.cxx,
         "cxx_flags": cxx_flags + ["-llz4"],
         "liblz4_version": meta.get("lz4_version", "unknown"),
