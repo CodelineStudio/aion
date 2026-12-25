@@ -73,6 +73,26 @@ pub fn builtin_verified_idioms() -> Vec<IdiomEntry> {
             unit: "ms".to_owned(),
             verified_tier: "Tier1SmtProved".to_owned(),
         },
+        IdiomEntry {
+            id: "lz4.decompress_block_simd_v2_json".to_owned(),
+            intent_sig: "64 KiB json_text corpus median-of-7, memcpy vload/vstore + 8B/4B paths".to_owned(),
+            ast_pattern: "if(src_len==0){return -1}; memcpy vload/vstore with 16B/8B/4B literal and match fast paths + scalar tails".to_owned(),
+            target_silicon: "znver4".to_owned(),
+            metric_name: "throughput".to_owned(),
+            metric_value: 2480.5,
+            unit: "MB/s".to_owned(),
+            verified_tier: "Tier2FuzzSanitized".to_owned(),
+        },
+        IdiomEntry {
+            id: "iree.linear_scale_4xf32".to_owned(),
+            intent_sig: "IREE 3.15.0 VMFB 10501B, max_abs_err=0.0".to_owned(),
+            ast_pattern: "linear_scale_4xf32 compiled via IREE 3.15.0 to VMFB (10501B) and executed on llvm-cpu-local-task".to_owned(),
+            target_silicon: "llvm-cpu-local-task".to_owned(),
+            metric_name: "latency".to_owned(),
+            metric_value: 27.708,
+            unit: "us".to_owned(),
+            verified_tier: "Tier2FuzzSanitized".to_owned(),
+        },
     ]
 }
 
@@ -202,7 +222,7 @@ mod tests {
     #[test]
     fn builtin_idioms_contain_verified_measurements() {
         let builtins = builtin_verified_idioms();
-        assert_eq!(builtins.len(), 5);
+        assert_eq!(builtins.len(), 7);
 
         let dot = builtins
             .iter()
@@ -251,12 +271,34 @@ mod tests {
         assert_eq!(inc.metric_value, 541.0);
         assert_eq!(inc.unit, "ms");
         assert_eq!(inc.verified_tier, "Tier1SmtProved");
+
+        let lz4_v2_json = builtins
+            .iter()
+            .find(|e| e.id == "lz4.decompress_block_simd_v2_json")
+            .expect("lz4.decompress_block_simd_v2_json");
+        assert_eq!(lz4_v2_json.target_silicon, "znver4");
+        assert_eq!(lz4_v2_json.metric_name, "throughput");
+        assert_eq!(lz4_v2_json.metric_value, 2480.5);
+        assert_eq!(lz4_v2_json.unit, "MB/s");
+        assert_eq!(lz4_v2_json.verified_tier, "Tier2FuzzSanitized");
+        assert!(lz4_v2_json.intent_sig.contains("json_text"));
+
+        let iree = builtins
+            .iter()
+            .find(|e| e.id == "iree.linear_scale_4xf32")
+            .expect("iree.linear_scale_4xf32");
+        assert_eq!(iree.target_silicon, "llvm-cpu-local-task");
+        assert_eq!(iree.metric_name, "latency");
+        assert_eq!(iree.metric_value, 27.708);
+        assert_eq!(iree.unit, "us");
+        assert_eq!(iree.verified_tier, "Tier2FuzzSanitized");
+        assert!(iree.intent_sig.contains("VMFB 10501B"));
     }
 
     #[test]
     fn query_filters_by_silicon_and_ranks_matches() {
         let all_sorted = query_idioms("", None, None);
-        assert_eq!(all_sorted.len(), 5);
+        assert_eq!(all_sorted.len(), 7);
         assert_eq!(all_sorted[0].id, "math.safe_inc_bounded");
 
         let avx = query_idioms("VFMA", Some("ZNVER4-AVX512"), None);
@@ -264,8 +306,12 @@ mod tests {
         assert_eq!(avx[0].id, "vec.dot_f32_avx512");
 
         let znver4 = query_idioms("", Some("znver4"), None);
-        assert_eq!(znver4.len(), 4);
+        assert_eq!(znver4.len(), 5);
         assert!(znver4.iter().all(|e| e.target_silicon.contains("znver4")));
+
+        let iree = query_idioms("linear_scale", Some("llvm-cpu-local-task"), None);
+        assert_eq!(iree.len(), 1);
+        assert_eq!(iree[0].id, "iree.linear_scale_4xf32");
 
         let no_match = query_idioms("lz4", Some("esbmc-8.9.0"), None);
         assert!(no_match.is_empty());
