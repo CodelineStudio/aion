@@ -20,8 +20,8 @@
 | `T12` | 12 | `docs/rfcs/RFC-003_verification_calculus_and_effects.md` | rfc | major | spec:green |
 | `T13` | 13 | `docs/rfcs/RFC-004_projections_and_advisory_diffs.md` | rfc | major | spec:green |
 | `T14` | 14 | `docs/rfcs/RFC-005_mcp_roles_and_diagnostics.md` | rfc | minor | spec:green |
-| `T15` | 15 | `docs/rfcs/RFC-006_cpp_bridge_and_assimilation.md` | rfc | major | awaiting:/approve |
-| `T16` | 16 | `docs/rfcs/RFC-007_silicon_capsules_and_heterogeneous_routing.md` | rfc | major | awaiting:/approve |
+| `T15` | 15 | `docs/rfcs/RFC-006_cpp_bridge_and_assimilation.md` | rfc | major | spec:green |
+| `T16` | 16 | `docs/rfcs/RFC-007_silicon_capsules_and_heterogeneous_routing.md` | rfc | major | spec:green |
 | `T17` | 17 | `docs/brainstorms/02_evergreen_epochs_iree_hotswap.md` | brainstorm | minor | pending |
 | `T18` | 18 | `docs/specs/INFRA-001_wave_conformance_runner.md` | infra | minor | spec:green |
 | `T19` | 19 | `docs/rfcs/RFC-008_dynamic_lib_gate_and_cross_dll_abi.md` | rfc | major | spec:green |
