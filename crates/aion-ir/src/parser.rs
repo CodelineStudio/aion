@@ -2027,7 +2027,7 @@ impl Parser {
         Ok(Expr::While {
             max_iters,
             invariant,
-            decreases: Box::new(decreases),
+            decreases,
             cond: Box::new(cond),
             body: Box::new(body),
         })
@@ -2764,6 +2764,28 @@ impl<'a> FnValidator<'a> {
     }
 }
 
+fn stmt_definitely_returns(expr: &Expr) -> bool {
+    match expr {
+        Expr::Return(_) | Expr::Unreachable => true,
+        Expr::Let { body, .. } | Expr::SetMut { body, .. } => stmt_definitely_returns(body),
+        Expr::Seq { stmts, tail } => {
+            stmts.iter().any(stmt_definitely_returns)
+                || tail.as_deref().is_some_and(stmt_definitely_returns)
+        }
+        Expr::If {
+            then_branch,
+            else_branch,
+            ..
+        } => else_branch
+            .as_deref()
+            .is_some_and(|eb| stmt_definitely_returns(then_branch) && stmt_definitely_returns(eb)),
+        Expr::Match { arms, .. } => {
+            !arms.is_empty() && arms.iter().all(|a| stmt_definitely_returns(&a.body))
+        }
+        _ => false,
+    }
+}
+
 fn definitely_returns(expr: &Expr) -> bool {
     match expr {
         Expr::Return(_) | Expr::Unreachable => true,
@@ -2771,7 +2793,7 @@ fn definitely_returns(expr: &Expr) -> bool {
         Expr::ForRange { .. } | Expr::While { .. } => false,
         Expr::Let { body, .. } | Expr::SetMut { body, .. } => definitely_returns(body),
         Expr::Seq { stmts, tail } => {
-            if stmts.iter().any(definitely_returns) {
+            if stmts.iter().any(stmt_definitely_returns) {
                 return true;
             }
             tail.as_deref().is_some_and(definitely_returns)

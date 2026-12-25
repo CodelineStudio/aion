@@ -902,7 +902,11 @@ fn emit_fn_node(
         let req_cpp = emit_expr(ctx, &f.id, tier, req, &env)?;
         match tier {
             CodegenTier::Tier1SmtProved => {
-                let _ = writeln!(out, "    [[assume({req_cpp})]];");
+                if !req_cpp.contains("aion_rt::trap_") && !req_cpp.contains("aion_rt::index_") {
+                    let _ = writeln!(out, "    [[assume({req_cpp})]];");
+                } else {
+                    let _ = writeln!(out, "    // @tier1-proved requires (trap-helper elided)");
+                }
             }
             CodegenTier::Tier2FuzzSanitized => {
                 let _ = writeln!(out, "    if (!({req_cpp})) __builtin_trap();");
@@ -938,7 +942,11 @@ fn emit_fn_node(
             let ens_cpp = emit_expr(ctx, &f.id, tier, ens, &ens_env)?;
             match tier {
                 CodegenTier::Tier1SmtProved => {
-                    let _ = writeln!(out, "    [[assume({ens_cpp})]];");
+                    if !ens_cpp.contains("aion_rt::trap_") && !ens_cpp.contains("aion_rt::index_") {
+                        let _ = writeln!(out, "    [[assume({ens_cpp})]];");
+                    } else {
+                        let _ = writeln!(out, "    // @tier1-proved ensures (trap-helper elided)");
+                    }
                 }
                 CodegenTier::Tier2FuzzSanitized => {
                     let _ = writeln!(out, "    if (!({ens_cpp})) __builtin_trap();");
@@ -1054,7 +1062,11 @@ fn emit_stmt(
             let cond_cpp = emit_expr(ctx, fn_id, tier, cond, env)?;
             match tier {
                 CodegenTier::Tier1SmtProved => {
-                    let _ = writeln!(out, "{pad}[[assume({cond_cpp})]];");
+                    if !cond_cpp.contains("aion_rt::trap_") && !cond_cpp.contains("aion_rt::index_") {
+                        let _ = writeln!(out, "{pad}[[assume({cond_cpp})]];");
+                    } else {
+                        let _ = writeln!(out, "{pad}// @tier1-proved assert (trap-helper elided)");
+                    }
                 }
                 CodegenTier::Tier2FuzzSanitized => {
                     let _ = writeln!(out, "{pad}if (!({cond_cpp})) __builtin_trap();");
@@ -1830,7 +1842,11 @@ fn emit_expr(
             let cond_cpp = emit_expr(ctx, fn_id, tier, cond, env)?;
             match tier {
                 CodegenTier::Tier1SmtProved => {
-                    Ok(format!("([&]() {{ [[assume({cond_cpp})]]; }}())"))
+                    if !cond_cpp.contains("aion_rt::trap_") && !cond_cpp.contains("aion_rt::index_") {
+                        Ok(format!("([&]() {{ [[assume({cond_cpp})]]; }}())"))
+                    } else {
+                        Ok("([&]() {}())".to_owned())
+                    }
                 }
                 CodegenTier::Tier2FuzzSanitized => {
                     Ok(format!("([&]() {{ if (!({cond_cpp})) __builtin_trap(); }}())"))
@@ -2028,7 +2044,7 @@ fn emit_scalar_alu(
             } else {
                 let a0 = cast_if_needed(&rendered[0], arg_tys[0].as_ref().map(cpp_type).as_deref(), &t);
                 Ok(format!(
-                    "aion_rt::trap_shl<{t}>({a0}, static_cast<std::uint32_t>({}))",
+                    "aion_rt::trap_shl<{t}>({a0}, {})",
                     rendered[1]
                 ))
             }
@@ -2051,7 +2067,7 @@ fn emit_scalar_alu(
             } else {
                 let a0 = cast_if_needed(&rendered[0], arg_tys[0].as_ref().map(cpp_type).as_deref(), &t);
                 Ok(format!(
-                    "aion_rt::trap_shr_u<{t}>({a0}, static_cast<std::uint32_t>({}))",
+                    "aion_rt::trap_shr_u<{t}>({a0}, {})",
                     rendered[1]
                 ))
             }
@@ -2074,7 +2090,7 @@ fn emit_scalar_alu(
             } else {
                 let a0 = cast_if_needed(&rendered[0], arg_tys[0].as_ref().map(cpp_type).as_deref(), &t);
                 Ok(format!(
-                    "aion_rt::trap_shr_s<{t}>({a0}, static_cast<std::uint32_t>({}))",
+                    "aion_rt::trap_shr_s<{t}>({a0}, {})",
                     rendered[1]
                 ))
             }

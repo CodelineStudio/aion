@@ -374,7 +374,7 @@ fn emit_fn_node(ctx: &mut RsCtx<'_>, out: &mut String, f: &FnNode) -> Result<(),
             CodegenTier::Tier1SmtProved => {
                 let _ = writeln!(
                     out,
-                    "    if !({req_rs}) {{ unsafe {{ core::hint::unreachable_unchecked(); }} }}"
+                    "    if !({req_rs}) {{ unreachable!(\"aion tier-1 requires violated\"); }}"
                 );
             }
             CodegenTier::Tier2FuzzSanitized => {
@@ -410,7 +410,7 @@ fn emit_fn_node(ctx: &mut RsCtx<'_>, out: &mut String, f: &FnNode) -> Result<(),
                 CodegenTier::Tier1SmtProved => {
                     let _ = writeln!(
                         out,
-                        "    if !({ens_rs}) {{ unsafe {{ core::hint::unreachable_unchecked(); }} }}"
+                        "    if !({ens_rs}) {{ unreachable!(\"aion tier-1 ensures violated\"); }}"
                     );
                 }
                 CodegenTier::Tier2FuzzSanitized => {
@@ -553,7 +553,7 @@ fn emit_stmt(
                 CodegenTier::Tier1SmtProved => {
                     let _ = writeln!(
                         out,
-                        "{pad}if !({cond_rs}) {{ unsafe {{ core::hint::unreachable_unchecked(); }} }}"
+                        "{pad}if !({cond_rs}) {{ unreachable!(\"aion tier-1 assert violated\"); }}"
                     );
                 }
                 CodegenTier::Tier2FuzzSanitized => {
@@ -565,7 +565,7 @@ fn emit_stmt(
         Expr::Unreachable => {
             match tier {
                 CodegenTier::Tier1SmtProved => {
-                    let _ = writeln!(out, "{pad}unsafe {{ core::hint::unreachable_unchecked(); }}");
+                    let _ = writeln!(out, "{pad}unreachable!(\"aion tier-1 unreachable\");");
                 }
                 CodegenTier::Tier2FuzzSanitized => {
                     let _ = writeln!(out, "{pad}unreachable!(\"reached unreachable\");");
@@ -651,7 +651,7 @@ fn emit_stmt(
                     CodegenTier::Tier1SmtProved => {
                         let _ = writeln!(
                             out,
-                            "{pad}    _ => {{ unsafe {{ core::hint::unreachable_unchecked(); }} }}"
+                            "{pad}    _ => {{ unreachable!(\"aion tier-1 match unreachable\"); }}"
                         );
                     }
                     CodegenTier::Tier2FuzzSanitized => {
@@ -1008,7 +1008,7 @@ fn emit_expr(
             if !has_catchall {
                 match tier {
                     CodegenTier::Tier1SmtProved => {
-                        out.push_str("_ => unsafe { core::hint::unreachable_unchecked() }, ");
+                        out.push_str("_ => unreachable!(\"aion tier-1 match unreachable\"), ");
                     }
                     CodegenTier::Tier2FuzzSanitized => {
                         out.push_str("_ => unreachable!(\"non-exhaustive match\"), ");
@@ -1140,7 +1140,7 @@ fn emit_expr(
             let cond_rs = emit_expr(ctx, fn_id, tier, cond, env)?;
             match tier {
                 CodegenTier::Tier1SmtProved => Ok(format!(
-                    "{{ if !({cond_rs}) {{ unsafe {{ core::hint::unreachable_unchecked(); }} }} }}"
+                    "{{ if !({cond_rs}) {{ unreachable!(\"aion tier-1 assert violated\"); }} }}"
                 )),
                 CodegenTier::Tier2FuzzSanitized => {
                     Ok(format!("{{ assert!({cond_rs}, \"assertion failed\"); }}"))
@@ -1149,7 +1149,7 @@ fn emit_expr(
         }
         Expr::Unreachable => match tier {
             CodegenTier::Tier1SmtProved => {
-                Ok("unsafe { core::hint::unreachable_unchecked() }".to_owned())
+                Ok("unreachable!(\"aion tier-1 unreachable\")".to_owned())
             }
             CodegenTier::Tier2FuzzSanitized => Ok("unreachable!(\"reached unreachable\")".to_owned()),
         },
@@ -1266,6 +1266,13 @@ fn emit_scalar_alu(
         }
         "fma" => {
             check_arity(3)?;
+            if matches!(ty, Type::F16 | Type::Bf16) {
+                return Err(codegen_diag(
+                    "UNSUPPORTED_HALF_FLOAT_OP",
+                    fn_id,
+                    "use_f32_or_f64",
+                ));
+            }
             Ok(format!(
                 "(({}) as {t}).mul_add(({}) as {t}, ({}) as {t})",
                 rendered[0], rendered[1], rendered[2]
@@ -1302,7 +1309,7 @@ fn emit_scalar_alu(
                 ))
             } else {
                 Ok(format!(
-                    "(({}) as {t}).checked_shl(({}) as u32).unwrap()",
+                    "(({}) as {t}).checked_shl(u32::try_from({}).unwrap()).unwrap()",
                     rendered[0], rendered[1]
                 ))
             }
@@ -1317,7 +1324,7 @@ fn emit_scalar_alu(
                 ))
             } else {
                 Ok(format!(
-                    "((({}) as {u}).checked_shr(({}) as u32).unwrap() as {t})",
+                    "((({}) as {u}).checked_shr(u32::try_from({}).unwrap()).unwrap() as {t})",
                     rendered[0], rendered[1]
                 ))
             }
@@ -1332,7 +1339,7 @@ fn emit_scalar_alu(
                 ))
             } else {
                 Ok(format!(
-                    "((({}) as {s}).checked_shr(({}) as u32).unwrap() as {t})",
+                    "((({}) as {s}).checked_shr(u32::try_from({}).unwrap()).unwrap() as {t})",
                     rendered[0], rendered[1]
                 ))
             }
@@ -1351,6 +1358,13 @@ fn emit_scalar_alu(
         }
         "abs" => {
             check_arity(1)?;
+            if matches!(ty, Type::F16 | Type::Bf16) {
+                return Err(codegen_diag(
+                    "UNSUPPORTED_HALF_FLOAT_OP",
+                    fn_id,
+                    "use_f32_or_f64",
+                ));
+            }
             if is_float_type(ty) {
                 Ok(format!("(({}) as {t}).abs()", rendered[0]))
             } else if is_signed_int_type(ty) {
@@ -1365,6 +1379,13 @@ fn emit_scalar_alu(
         }
         "sqrt" => {
             check_arity(1)?;
+            if matches!(ty, Type::F16 | Type::Bf16) {
+                return Err(codegen_diag(
+                    "UNSUPPORTED_HALF_FLOAT_OP",
+                    fn_id,
+                    "use_f32_or_f64",
+                ));
+            }
             Ok(format!("(({}) as {t}).sqrt()", rendered[0]))
         }
         "min" | "max" => {

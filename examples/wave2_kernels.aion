@@ -49,10 +49,10 @@ fn rng.next_mix(state:u32)->out:u32{
 @fp(strict)
 fn vec.dot_f32(a:Slice<f32>,b:Slice<f32>,n:u32)->out:f32{
   let mut acc:f32=f32(0.0);
-  for(i:u32 in u32(0)..n){
-    let ai:f32=a[i];
-    let bi:f32=b[i];
-    acc=alu::fma<f32>(ai,bi,acc)[rounding=rn];
+  for i:u32 in u32(0)..n{
+    let ai:f32=a[i]:f32;
+    let bi:f32=b[i]:f32;
+    set acc=alu::fma<f32>(ai,bi,acc)[rounding=rn];
   }
   return acc;
 }
@@ -63,14 +63,14 @@ fn vec.dot_f32(a:Slice<f32>,b:Slice<f32>,n:u32)->out:f32{
 @effects(mem.arg_mut)
 @fp(strict)
 fn array.clamp_scale(dst:SliceMut<f32>,n:u32,scale:f32,hi:f32)->out:u32{
-  for(i:u32 in u32(0)..n){
-    let v:f32=alu::mul<f32>(dst[i],scale)[rounding=rn];
+  for i:u32 in u32(0)..n{
+    let v:f32=alu::mul<f32>(dst[i]:f32,scale)[rounding=rn];
     let c:f32=if(alu::fgt<bool>(v,hi)){
       hi
     }else{
       v
     };
-    dst[i]=c;
+    set dst[i]=c;
   }
   return n;
 }

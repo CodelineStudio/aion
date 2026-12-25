@@ -703,8 +703,8 @@ pub(crate) fn make_diag(
 mod tests {
     use super::*;
     use aion_ir::{
-        EnumDecl, EnumVariant, LANG_EPOCH, MatchArm, Param, Provenance, ScalarLit, StructDecl,
-        Type,
+        EnumDecl, EnumVariant, LANG_EPOCH, MatchArm, Param, Pattern, Provenance, ScalarLit,
+        StructDecl, Type,
     };
 
     fn prov() -> Provenance {
@@ -1002,7 +1002,7 @@ mod tests {
                             unroll: Some(2),
                             invariant: None,
                             decreases: None,
-                            body: Expr::SetMut {
+                            body: Box::new(Expr::SetMut {
                                 target: "dst".to_owned(),
                                 field: None,
                                 index: Some(Box::new(Expr::Ref("i".to_owned()))),
@@ -1012,7 +1012,7 @@ mod tests {
                                     elem_type: Type::F32,
                                 }),
                                 body: Box::new(Expr::Unit),
-                            },
+                            }),
                         },
                         Expr::Assert(Box::new(Expr::Lit(ScalarLit::Bool(true)))),
                     ],

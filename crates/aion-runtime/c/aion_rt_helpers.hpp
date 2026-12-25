@@ -306,37 +306,55 @@ template <typename T>
     return static_cast<T>(a % b);
 }
 
-template <typename T>
-    requires std::is_integral_v<T> && (!std::is_same_v<T, bool>)
-[[nodiscard]] inline T trap_shl(T a, std::uint32_t shift) noexcept {
-    constexpr std::uint32_t kBits = static_cast<std::uint32_t>(sizeof(T) * 8U);
-    if (shift >= kBits) {
+template <typename T, typename ShiftT>
+    requires std::is_integral_v<T> && (!std::is_same_v<T, bool>) && std::is_integral_v<ShiftT> && (!std::is_same_v<ShiftT, bool>)
+[[nodiscard]] inline T trap_shl(T a, ShiftT shift) noexcept {
+    constexpr std::uint64_t kBits = static_cast<std::uint64_t>(sizeof(T) * 8U);
+    if constexpr (std::is_signed_v<ShiftT>) {
+        if (shift < static_cast<ShiftT>(0)) {
+            __builtin_trap();
+        }
+    }
+    const auto u_shift = static_cast<std::uint64_t>(shift);
+    if (u_shift >= kBits) {
         __builtin_trap();
     }
     using U = std::make_unsigned_t<T>;
-    return static_cast<T>(static_cast<U>(a) << shift);
+    return static_cast<T>(static_cast<U>(a) << static_cast<std::uint32_t>(u_shift));
 }
 
-template <typename T>
-    requires std::is_integral_v<T> && (!std::is_same_v<T, bool>)
-[[nodiscard]] inline T trap_shr_u(T a, std::uint32_t shift) noexcept {
-    constexpr std::uint32_t kBits = static_cast<std::uint32_t>(sizeof(T) * 8U);
-    if (shift >= kBits) {
+template <typename T, typename ShiftT>
+    requires std::is_integral_v<T> && (!std::is_same_v<T, bool>) && std::is_integral_v<ShiftT> && (!std::is_same_v<ShiftT, bool>)
+[[nodiscard]] inline T trap_shr_u(T a, ShiftT shift) noexcept {
+    constexpr std::uint64_t kBits = static_cast<std::uint64_t>(sizeof(T) * 8U);
+    if constexpr (std::is_signed_v<ShiftT>) {
+        if (shift < static_cast<ShiftT>(0)) {
+            __builtin_trap();
+        }
+    }
+    const auto u_shift = static_cast<std::uint64_t>(shift);
+    if (u_shift >= kBits) {
         __builtin_trap();
     }
     using U = std::make_unsigned_t<T>;
-    return static_cast<T>(static_cast<U>(a) >> shift);
+    return static_cast<T>(static_cast<U>(a) >> static_cast<std::uint32_t>(u_shift));
 }
 
-template <typename T>
-    requires std::is_integral_v<T> && (!std::is_same_v<T, bool>)
-[[nodiscard]] inline T trap_shr_s(T a, std::uint32_t shift) noexcept {
-    constexpr std::uint32_t kBits = static_cast<std::uint32_t>(sizeof(T) * 8U);
-    if (shift >= kBits) {
+template <typename T, typename ShiftT>
+    requires std::is_integral_v<T> && (!std::is_same_v<T, bool>) && std::is_integral_v<ShiftT> && (!std::is_same_v<ShiftT, bool>)
+[[nodiscard]] inline T trap_shr_s(T a, ShiftT shift) noexcept {
+    constexpr std::uint64_t kBits = static_cast<std::uint64_t>(sizeof(T) * 8U);
+    if constexpr (std::is_signed_v<ShiftT>) {
+        if (shift < static_cast<ShiftT>(0)) {
+            __builtin_trap();
+        }
+    }
+    const auto u_shift = static_cast<std::uint64_t>(shift);
+    if (u_shift >= kBits) {
         __builtin_trap();
     }
     using S = std::make_signed_t<T>;
-    return static_cast<T>(static_cast<S>(a) >> shift);
+    return static_cast<T>(static_cast<S>(a) >> static_cast<std::uint32_t>(u_shift));
 }
 
 template <typename T>

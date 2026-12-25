@@ -589,15 +589,17 @@ mod tests {
         assert!(cpp_t1.contains("__restrict"));
         assert!(!cpp_t1.contains("__fuel"));
 
-        // Rust Tier 2: ZERO unreachable_unchecked
+        // Rust Tier 2: ZERO unsafe, ZERO unreachable_unchecked, keeps assert + __fuel
         let rs_t2 = emit_rust(&nodes, "tier.aion", &opts_t2).unwrap();
+        assert!(!rs_t2.contains("unsafe"));
         assert!(!rs_t2.contains("unreachable_unchecked"));
         assert!(rs_t2.contains("assert!("));
         assert!(rs_t2.contains("__fuel"));
 
-        // Rust Tier 1: uses unreachable_unchecked
+        // Rust Tier 1: STILL ZERO unsafe (safe unreachable! invariant), omits __fuel
         let rs_t1 = emit_rust(&nodes, "tier.aion", &opts_t1).unwrap();
-        assert!(rs_t1.contains("unreachable_unchecked"));
+        assert!(!rs_t1.contains("unsafe"));
+        assert!(rs_t1.contains("unreachable!"));
         assert!(!rs_t1.contains("__fuel"));
     }
 

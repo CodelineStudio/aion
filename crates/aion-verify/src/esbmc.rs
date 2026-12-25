@@ -100,17 +100,7 @@ pub(crate) fn emit_esbmc_c(node: &FnNode, all_nodes: &[TopNode]) -> Option<Strin
     out.push_str("#include <math.h>\n");
     out.push_str("#include <stdbool.h>\n");
     out.push_str("#include <stdint.h>\n\n");
-    out.push_str("extern _Bool nondet_bool(void);\n");
-    out.push_str("extern signed char nondet_char(void);\n");
-    out.push_str("extern unsigned char nondet_uchar(void);\n");
-    out.push_str("extern short nondet_short(void);\n");
-    out.push_str("extern unsigned short nondet_ushort(void);\n");
-    out.push_str("extern int nondet_int(void);\n");
-    out.push_str("extern unsigned int nondet_uint(void);\n");
-    out.push_str("extern long nondet_long(void);\n");
-    out.push_str("extern unsigned long nondet_ulong(void);\n");
-    out.push_str("extern float nondet_float(void);\n");
-    out.push_str("extern double nondet_double(void);\n\n");
+    out.push_str("// nondet_* intrinsics come from ESBMC 8.9.0's built-in esbmc_intrinsics.h.\n\n");
     out.push_str("static inline float aion_f32_from_bits(uint32_t bits) {\n");
     out.push_str("    union { uint32_t u; float f; } v;\n");
     out.push_str("    v.u = bits;\n");
@@ -673,15 +663,16 @@ fn emit_c_alu(op: &str, ty: &Type, a: &[String], overflow: Option<&str>) -> Opti
                 _ => "*",
             };
             if overflow == Some("wrap") {
-                let mask = match ty {
-                    Type::U8 | Type::I8 => Some("UINT64_C(0xFF)"),
-                    Type::U16 | Type::I16 => Some("UINT64_C(0xFFFF)"),
-                    Type::U32 | Type::I32 => Some("UINT64_C(0xFFFFFFFF)"),
-                    _ => None,
-                }?;
-                // Widen to uint64_t and mask so --unsigned-overflow-check never flags intentional wrapping.
+                let (ut, mask) = match ty {
+                    Type::U8 | Type::I8 => ("uint8_t", "UINT64_C(0xFF)"),
+                    Type::U16 | Type::I16 => ("uint16_t", "UINT64_C(0xFFFF)"),
+                    Type::U32 | Type::I32 => ("uint32_t", "UINT64_C(0xFFFFFFFF)"),
+                    _ => return None,
+                };
+                // Cast through matching unsigned width before widening to uint64_t so negative
+                // signed values never sign-extend into false --unsigned-overflow-check failures.
                 Some(format!(
-                    "({ct})((((uint64_t)({})) {sym} ((uint64_t)({}))) & {mask})",
+                    "({ct})((((uint64_t)({ut})({})) {sym} ((uint64_t)({ut})({}))) & {mask})",
                     a[0], a[1]
                 ))
             } else {
