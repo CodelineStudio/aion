@@ -223,7 +223,22 @@ def check_patch_file(
                     json.loads(text)
                 except json.JSONDecodeError as exc:
                     errors.append(f"Invalid JSON in {rel}: {exc}")
-            elif rel.endswith((".ain", ".aic", ".aim")):
+            elif rel.endswith(".aim"):
+                try:
+                    manifest_obj = json.loads(text)
+                    if not isinstance(manifest_obj, dict):
+                        errors.append(f"Invalid .aim manifest in {rel}: expected JSON object")
+                except json.JSONDecodeError as exc:
+                    errors.append(f"Invalid .aim JSON in {rel}: {exc}")
+            elif rel.endswith((".ain", ".aic")):
+                stripped_head = text.lstrip()
+                if stripped_head.startswith("@"):
+                    # Canonical C1t_cc braced format (RFC-011): enforce hygiene; AST/hash checks run in wave build.
+                    if "\t" in text or "\r" in text:
+                        errors.append(f"Invalid whitespace (tab/CR) in C1t_cc file {rel}")
+                    if text.startswith("\ufeff"):
+                        errors.append(f"Invalid UTF-8 BOM in C1t_cc file {rel}")
+                    continue
                 new_nodes, parse_errs = extract_node_hashes(text, rel)
                 errors.extend(parse_errs)
                 if not allow_contract_change:
