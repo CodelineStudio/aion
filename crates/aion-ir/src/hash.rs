@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::cbor::CborValue;
 use crate::format::type_to_string;
-use crate::{AionDiagnostic, Expr, NodeHashes, Param, ScalarLit, TopNode, Type};
+use crate::{AionDiagnostic, Expr, NodeHashes, Param, Pattern, ScalarLit, TopNode, Type};
 
 const TAG_CONTRACT: u8 = 0xA1;
 const TAG_ORACLE: u8 = 0xA2;
@@ -137,6 +137,49 @@ fn cbor_opt_str(s: &Option<String>) -> CborValue {
     }
 }
 
+fn cbor_i64(v: i64) -> CborValue {
+    if v < 0 {
+        CborValue::NegInt(v)
+    } else {
+        CborValue::UInt(v as u64)
+    }
+}
+
+fn cbor_opt_expr(expr: &Option<Box<Expr>>) -> CborValue {
+    match expr {
+        Some(e) => cbor_expr(e),
+        None => CborValue::Null,
+    }
+}
+
+fn cbor_opt_u32(v: &Option<u32>) -> CborValue {
+    match v {
+        Some(n) => CborValue::UInt(u64::from(*n)),
+        None => CborValue::Null,
+    }
+}
+
+fn cbor_pattern(pat: &Pattern) -> CborValue {
+    match pat {
+        Pattern::Wild => CborValue::Array(vec![cbor_text("W")]),
+        Pattern::Bind(name) => CborValue::Array(vec![cbor_text("B"), cbor_text(name)]),
+        Pattern::Lit(lit) => CborValue::Array(vec![cbor_text("Lt"), cbor_scalar_lit(lit)]),
+        Pattern::Enum {
+            enum_id,
+            variant,
+            payload,
+        } => CborValue::Array(vec![
+            cbor_text("En"),
+            cbor_text(enum_id),
+            cbor_text(variant),
+            match payload {
+                Some(p) => cbor_pattern(p),
+                None => CborValue::Null,
+            },
+        ]),
+    }
+}
+
 fn cbor_expr(expr: &Expr) -> CborValue {
     match expr {
         Expr::Unit => CborValue::Array(vec![cbor_text("U")]),
@@ -223,6 +266,102 @@ fn cbor_expr(expr: &Expr) -> CborValue {
                 None => CborValue::Null,
             },
         ]),
+        Expr::StructLit { struct_id, fields } => CborValue::Array(vec![
+            cbor_text("Sl"),
+            cbor_text(struct_id),
+            CborValue::Array(
+                fields
+                    .iter()
+                    .map(|(k, v)| CborValue::Array(vec![cbor_text(k), cbor_expr(v)]))
+                    .collect(),
+            ),
+        ]),
+        Expr::Field { base, name } => {
+            CborValue::Array(vec![cbor_text("Fd"), cbor_expr(base), cbor_text(name)])
+        }
+        Expr::EnumLit {
+            enum_id,
+            variant,
+            payload,
+        } => CborValue::Array(vec![
+            cbor_text("El"),
+            cbor_text(enum_id),
+            cbor_text(variant),
+            cbor_opt_expr(payload),
+        ]),
+        Expr::Match { scrutinee, arms } => CborValue::Array(vec![
+            cbor_text("Mt"),
+            cbor_expr(scrutinee),
+            CborValue::Array(
+                arms.iter()
+                    .map(|a| CborValue::Array(vec![cbor_pattern(&a.pat), cbor_expr(&a.body)]))
+                    .collect(),
+            ),
+        ]),
+        Expr::IndexGet {
+            base,
+            index,
+            elem_type,
+        } => CborValue::Array(vec![
+            cbor_text("Ig"),
+            cbor_expr(base),
+            cbor_expr(index),
+            cbor_type(elem_type),
+        ]),
+        Expr::SetMut {
+            target,
+            field,
+            index,
+            val,
+            body,
+        } => CborValue::Array(vec![
+            cbor_text("Sm"),
+            cbor_text(target),
+            cbor_opt_str(field),
+            cbor_opt_expr(index),
+            cbor_expr(val),
+            cbor_expr(body),
+        ]),
+        Expr::ForRange {
+            var,
+            ty,
+            start,
+            end,
+            step,
+            unroll,
+            invariant,
+            decreases,
+            body,
+        } => CborValue::Array(vec![
+            cbor_text("Fr"),
+            cbor_text(var),
+            cbor_type(ty),
+            cbor_expr(start),
+            cbor_expr(end),
+            cbor_opt_expr(step),
+            cbor_opt_u32(unroll),
+            cbor_opt_expr(invariant),
+            cbor_opt_expr(decreases),
+            cbor_expr(body),
+        ]),
+        Expr::While {
+            max_iters,
+            invariant,
+            decreases,
+            cond,
+            body,
+        } => CborValue::Array(vec![
+            cbor_text("Wh"),
+            CborValue::UInt(u64::from(*max_iters)),
+            cbor_opt_expr(invariant),
+            cbor_expr(decreases),
+            cbor_expr(cond),
+            cbor_expr(body),
+        ]),
+        Expr::Break => CborValue::Array(vec![cbor_text("Br")]),
+        Expr::Continue => CborValue::Array(vec![cbor_text("Co")]),
+        Expr::Assert(e) => CborValue::Array(vec![cbor_text("As"), cbor_expr(e)]),
+        Expr::Unreachable => CborValue::Array(vec![cbor_text("Ur")]),
     }
 }
 
@@ -233,7 +372,7 @@ fn cbor_expr(expr: &Expr) -> CborValue {
 pub fn compute_node_hashes(node: &TopNode) -> NodeHashes {
     match node {
         TopNode::Fn(f) => {
-            let contract = CborValue::Map(vec![
+            let mut contract_entries = vec![
                 (cbor_text("k"), cbor_text("Fn")),
                 (cbor_text("e"), CborValue::UInt(u64::from(f.lang_epoch))),
                 (cbor_text("i"), cbor_text(&f.id)),
@@ -244,8 +383,27 @@ pub fn compute_node_hashes(node: &TopNode) -> NodeHashes {
                     CborValue::Array(f.inputs.iter().map(cbor_param).collect()),
                 ),
                 (cbor_text("o"), cbor_param(&f.output)),
-            ]);
-            let oracle = CborValue::Null;
+            ];
+            if let Some(md) = f.max_depth {
+                contract_entries.push((cbor_text("md"), CborValue::UInt(u64::from(md))));
+            }
+            if !f.requires.is_empty() {
+                contract_entries.push((
+                    cbor_text("req"),
+                    CborValue::Array(f.requires.iter().map(cbor_expr).collect()),
+                ));
+            }
+            if !f.ensures.is_empty() {
+                contract_entries.push((
+                    cbor_text("ens"),
+                    CborValue::Array(f.ensures.iter().map(cbor_expr).collect()),
+                ));
+            }
+            let contract = CborValue::Map(contract_entries);
+            let oracle = match &f.scalar_oracle {
+                Some(expr) => cbor_expr(expr),
+                None => CborValue::Null,
+            };
             let body = cbor_expr(&f.body);
             let policy = CborValue::Map(vec![]);
 
@@ -292,6 +450,61 @@ pub fn compute_node_hashes(node: &TopNode) -> NodeHashes {
                 policy_hash: blake3_domain_hex(TAG_POLICY, &policy),
             }
         }
+        TopNode::Struct(s) => {
+            let contract = CborValue::Map(vec![
+                (cbor_text("k"), cbor_text("St")),
+                (cbor_text("e"), CborValue::UInt(u64::from(s.lang_epoch))),
+                (cbor_text("i"), cbor_text(&s.id)),
+                (cbor_text("ef"), cbor_effects(&s.effects)),
+                (cbor_text("al"), CborValue::UInt(u64::from(s.align))),
+                (
+                    cbor_text("fs"),
+                    CborValue::Array(s.fields.iter().map(cbor_param).collect()),
+                ),
+            ]);
+            let oracle = CborValue::Null;
+            let body = CborValue::Map(vec![]);
+            let policy = CborValue::Map(vec![]);
+
+            NodeHashes {
+                contract_hash: blake3_domain_hex(TAG_CONTRACT, &contract),
+                oracle_hash: blake3_domain_hex(TAG_ORACLE, &oracle),
+                body_hash: blake3_domain_hex(TAG_BODY, &body),
+                policy_hash: blake3_domain_hex(TAG_POLICY, &policy),
+            }
+        }
+        TopNode::Enum(e) => {
+            let variants = e
+                .variants
+                .iter()
+                .map(|v| {
+                    CborValue::Array(vec![
+                        cbor_text(&v.name),
+                        cbor_i64(v.tag),
+                        cbor_opt_type(&v.payload),
+                    ])
+                })
+                .collect();
+            let contract = CborValue::Map(vec![
+                (cbor_text("k"), cbor_text("En")),
+                (cbor_text("e"), CborValue::UInt(u64::from(e.lang_epoch))),
+                (cbor_text("i"), cbor_text(&e.id)),
+                (cbor_text("ef"), cbor_effects(&e.effects)),
+                (cbor_text("tt"), cbor_type(&e.tag_type)),
+                (cbor_text("ex"), CborValue::Bool(e.exhaustive)),
+                (cbor_text("vs"), CborValue::Array(variants)),
+            ]);
+            let oracle = CborValue::Null;
+            let body = CborValue::Map(vec![]);
+            let policy = CborValue::Map(vec![]);
+
+            NodeHashes {
+                contract_hash: blake3_domain_hex(TAG_CONTRACT, &contract),
+                oracle_hash: blake3_domain_hex(TAG_ORACLE, &oracle),
+                body_hash: blake3_domain_hex(TAG_BODY, &body),
+                policy_hash: blake3_domain_hex(TAG_POLICY, &policy),
+            }
+        }
     }
 }
 
@@ -302,22 +515,46 @@ pub fn encode_b2_obj(node: &TopNode) -> serde_json::Value {
             let mut effs = f.effects.clone();
             effs.sort();
             effs.dedup();
-            serde_json::json!({
-                "k": "Fn",
-                "e": f.lang_epoch,
-                "i": f.id,
-                "in": f.intent,
-                "pr": {
+            let mut m = serde_json::Map::new();
+            m.insert("k".to_string(), serde_json::json!("Fn"));
+            m.insert("e".to_string(), serde_json::json!(f.lang_epoch));
+            m.insert("i".to_string(), serde_json::json!(f.id));
+            m.insert("in".to_string(), serde_json::json!(f.intent));
+            m.insert(
+                "pr".to_string(),
+                serde_json::json!({
                     "a": f.provenance.author,
                     "e": f.provenance.epoch,
                     "t": f.provenance.tool,
-                },
-                "ef": effs,
-                "fp": f.fp,
-                "ps": f.inputs.iter().map(encode_param_b2).collect::<Vec<_>>(),
-                "o": encode_param_b2(&f.output),
-                "b": encode_expr_b2(&f.body),
-            })
+                }),
+            );
+            m.insert("ef".to_string(), serde_json::json!(effs));
+            m.insert("fp".to_string(), serde_json::json!(f.fp));
+            if let Some(md) = f.max_depth {
+                m.insert("md".to_string(), serde_json::json!(md));
+            }
+            m.insert(
+                "ps".to_string(),
+                serde_json::Value::Array(f.inputs.iter().map(encode_param_b2).collect()),
+            );
+            m.insert("o".to_string(), encode_param_b2(&f.output));
+            if !f.requires.is_empty() {
+                m.insert(
+                    "req".to_string(),
+                    serde_json::Value::Array(f.requires.iter().map(encode_expr_b2).collect()),
+                );
+            }
+            if !f.ensures.is_empty() {
+                m.insert(
+                    "ens".to_string(),
+                    serde_json::Value::Array(f.ensures.iter().map(encode_expr_b2).collect()),
+                );
+            }
+            if let Some(oracle) = &f.scalar_oracle {
+                m.insert("or".to_string(), encode_expr_b2(oracle));
+            }
+            m.insert("b".to_string(), encode_expr_b2(&f.body));
+            serde_json::Value::Object(m)
         }
         TopNode::ExternCpp(e) => {
             let mut effs = e.effects.clone();
@@ -344,6 +581,53 @@ pub fn encode_b2_obj(node: &TopNode) -> serde_json::Value {
                 "vz": e.vzeroupper,
                 "ps": e.inputs.iter().map(encode_param_b2).collect::<Vec<_>>(),
                 "o": encode_param_b2(&e.output),
+            })
+        }
+        TopNode::Struct(s) => {
+            let mut effs = s.effects.clone();
+            effs.sort();
+            effs.dedup();
+            serde_json::json!({
+                "k": "St",
+                "e": s.lang_epoch,
+                "i": s.id,
+                "in": s.intent,
+                "pr": {
+                    "a": s.provenance.author,
+                    "e": s.provenance.epoch,
+                    "t": s.provenance.tool,
+                },
+                "ef": effs,
+                "al": s.align,
+                "fs": s.fields.iter().map(encode_param_b2).collect::<Vec<_>>(),
+            })
+        }
+        TopNode::Enum(e) => {
+            let mut effs = e.effects.clone();
+            effs.sort();
+            effs.dedup();
+            serde_json::json!({
+                "k": "En",
+                "e": e.lang_epoch,
+                "i": e.id,
+                "in": e.intent,
+                "pr": {
+                    "a": e.provenance.author,
+                    "e": e.provenance.epoch,
+                    "t": e.provenance.tool,
+                },
+                "ef": effs,
+                "tt": type_to_string(&e.tag_type),
+                "ex": e.exhaustive,
+                "vs": e.variants.iter().map(|v| {
+                    let mut m = serde_json::Map::new();
+                    m.insert("n".to_string(), serde_json::json!(v.name));
+                    m.insert("tg".to_string(), serde_json::json!(v.tag));
+                    if let Some(pl) = &v.payload {
+                        m.insert("pl".to_string(), serde_json::json!(type_to_string(pl)));
+                    }
+                    serde_json::Value::Object(m)
+                }).collect::<Vec<_>>(),
             })
         }
     }
@@ -483,6 +767,144 @@ fn encode_expr_b2(expr: &Expr) -> serde_json::Value {
             }
             serde_json::Value::Object(m)
         }
+        Expr::StructLit { struct_id, fields } => serde_json::json!({
+            "k": "Sl",
+            "id": struct_id,
+            "fs": fields.iter().map(|(k, v)| serde_json::json!([k, encode_expr_b2(v)])).collect::<Vec<_>>(),
+        }),
+        Expr::Field { base, name } => serde_json::json!({
+            "k": "Fd",
+            "b": encode_expr_b2(base),
+            "n": name,
+        }),
+        Expr::EnumLit {
+            enum_id,
+            variant,
+            payload,
+        } => {
+            let mut m = serde_json::Map::new();
+            m.insert("k".to_string(), serde_json::json!("El"));
+            m.insert("id".to_string(), serde_json::json!(enum_id));
+            m.insert("v".to_string(), serde_json::json!(variant));
+            if let Some(p) = payload {
+                m.insert("p".to_string(), encode_expr_b2(p));
+            }
+            serde_json::Value::Object(m)
+        }
+        Expr::Match { scrutinee, arms } => serde_json::json!({
+            "k": "X",
+            "s": encode_expr_b2(scrutinee),
+            "as": arms.iter().map(|a| serde_json::json!({
+                "p": encode_pattern_b2(&a.pat),
+                "b": encode_expr_b2(&a.body),
+            })).collect::<Vec<_>>(),
+        }),
+        Expr::IndexGet {
+            base,
+            index,
+            elem_type,
+        } => serde_json::json!({
+            "k": "Ig",
+            "b": encode_expr_b2(base),
+            "i": encode_expr_b2(index),
+            "t": type_to_string(elem_type),
+        }),
+        Expr::SetMut {
+            target,
+            field,
+            index,
+            val,
+            body,
+        } => {
+            let mut m = serde_json::Map::new();
+            m.insert("k".to_string(), serde_json::json!("Sm"));
+            m.insert("tg".to_string(), serde_json::json!(target));
+            if let Some(f) = field {
+                m.insert("f".to_string(), serde_json::json!(f));
+            }
+            if let Some(idx) = index {
+                m.insert("i".to_string(), encode_expr_b2(idx));
+            }
+            m.insert("v".to_string(), encode_expr_b2(val));
+            m.insert("b".to_string(), encode_expr_b2(body));
+            serde_json::Value::Object(m)
+        }
+        Expr::ForRange {
+            var,
+            ty,
+            start,
+            end,
+            step,
+            unroll,
+            invariant,
+            decreases,
+            body,
+        } => {
+            let mut m = serde_json::Map::new();
+            m.insert("k".to_string(), serde_json::json!("Fr"));
+            m.insert("vr".to_string(), serde_json::json!(var));
+            m.insert("t".to_string(), serde_json::json!(type_to_string(ty)));
+            m.insert("st".to_string(), encode_expr_b2(start));
+            m.insert("en".to_string(), encode_expr_b2(end));
+            if let Some(sp) = step {
+                m.insert("sp".to_string(), encode_expr_b2(sp));
+            }
+            if let Some(u) = unroll {
+                m.insert("un".to_string(), serde_json::json!(u));
+            }
+            if let Some(inv) = invariant {
+                m.insert("iv".to_string(), encode_expr_b2(inv));
+            }
+            if let Some(dec) = decreases {
+                m.insert("dc".to_string(), encode_expr_b2(dec));
+            }
+            m.insert("b".to_string(), encode_expr_b2(body));
+            serde_json::Value::Object(m)
+        }
+        Expr::While {
+            max_iters,
+            invariant,
+            decreases,
+            cond,
+            body,
+        } => {
+            let mut m = serde_json::Map::new();
+            m.insert("k".to_string(), serde_json::json!("Wh"));
+            m.insert("mi".to_string(), serde_json::json!(max_iters));
+            if let Some(inv) = invariant {
+                m.insert("iv".to_string(), encode_expr_b2(inv));
+            }
+            m.insert("dc".to_string(), encode_expr_b2(decreases));
+            m.insert("c".to_string(), encode_expr_b2(cond));
+            m.insert("b".to_string(), encode_expr_b2(body));
+            serde_json::Value::Object(m)
+        }
+        Expr::Break => serde_json::json!({"k": "Br"}),
+        Expr::Continue => serde_json::json!({"k": "Co"}),
+        Expr::Assert(e) => serde_json::json!({"k": "As", "e": encode_expr_b2(e)}),
+        Expr::Unreachable => serde_json::json!({"k": "Ur"}),
+    }
+}
+
+fn encode_pattern_b2(pat: &Pattern) -> serde_json::Value {
+    match pat {
+        Pattern::Wild => serde_json::json!({"k": "W"}),
+        Pattern::Bind(name) => serde_json::json!({"k": "B", "n": name}),
+        Pattern::Lit(lit) => serde_json::json!({"k": "Lt", "l": encode_scalar_b2(lit)}),
+        Pattern::Enum {
+            enum_id,
+            variant,
+            payload,
+        } => {
+            let mut m = serde_json::Map::new();
+            m.insert("k".to_string(), serde_json::json!("En"));
+            m.insert("id".to_string(), serde_json::json!(enum_id));
+            m.insert("v".to_string(), serde_json::json!(variant));
+            if let Some(p) = payload {
+                m.insert("p".to_string(), encode_pattern_b2(p));
+            }
+            serde_json::Value::Object(m)
+        }
     }
 }
 
@@ -503,6 +925,15 @@ pub fn verify_effect_lattice(nodes: &[TopNode]) -> Result<(), AionDiagnostic> {
         if let TopNode::Fn(f) = node {
             let caller_effs = table.get(f.id.as_str()).cloned().unwrap_or_default();
             let mut callees = Vec::new();
+            for req in &f.requires {
+                collect_callees(req, &mut callees);
+            }
+            for ens in &f.ensures {
+                collect_callees(ens, &mut callees);
+            }
+            if let Some(oracle) = &f.scalar_oracle {
+                collect_callees(oracle, &mut callees);
+            }
             collect_callees(&f.body, &mut callees);
             for callee in callees {
                 if let Some(callee_effs) = table.get(callee) {
@@ -534,7 +965,7 @@ pub fn verify_effect_lattice(nodes: &[TopNode]) -> Result<(), AionDiagnostic> {
 
 fn collect_callees<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
     match expr {
-        Expr::Unit | Expr::Ref(_) | Expr::Lit(_) | Expr::ByteLit(_) => {}
+        Expr::Unit | Expr::Ref(_) | Expr::Lit(_) | Expr::ByteLit(_) | Expr::Break | Expr::Continue | Expr::Unreachable => {}
         Expr::ArrayLit { elems, .. } => {
             for e in elems {
                 collect_callees(e, out);
@@ -573,7 +1004,7 @@ fn collect_callees<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
             collect_callees(val, out);
             collect_callees(body, out);
         }
-        Expr::Return(v) => collect_callees(v, out),
+        Expr::Return(v) | Expr::Assert(v) => collect_callees(v, out),
         Expr::Seq { stmts, tail } => {
             for s in stmts {
                 collect_callees(s, out);
@@ -581,6 +1012,72 @@ fn collect_callees<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
             if let Some(t) = tail {
                 collect_callees(t, out);
             }
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                collect_callees(v, out);
+            }
+        }
+        Expr::Field { base, .. } => collect_callees(base, out),
+        Expr::EnumLit { payload, .. } => {
+            if let Some(p) = payload {
+                collect_callees(p, out);
+            }
+        }
+        Expr::Match { scrutinee, arms } => {
+            collect_callees(scrutinee, out);
+            for arm in arms {
+                collect_callees(&arm.body, out);
+            }
+        }
+        Expr::IndexGet { base, index, .. } => {
+            collect_callees(base, out);
+            collect_callees(index, out);
+        }
+        Expr::SetMut {
+            index, val, body, ..
+        } => {
+            if let Some(idx) = index {
+                collect_callees(idx, out);
+            }
+            collect_callees(val, out);
+            collect_callees(body, out);
+        }
+        Expr::ForRange {
+            start,
+            end,
+            step,
+            invariant,
+            decreases,
+            body,
+            ..
+        } => {
+            collect_callees(start, out);
+            collect_callees(end, out);
+            if let Some(sp) = step {
+                collect_callees(sp, out);
+            }
+            if let Some(inv) = invariant {
+                collect_callees(inv, out);
+            }
+            if let Some(dec) = decreases {
+                collect_callees(dec, out);
+            }
+            collect_callees(body, out);
+        }
+        Expr::While {
+            invariant,
+            decreases,
+            cond,
+            body,
+            ..
+        } => {
+            if let Some(inv) = invariant {
+                collect_callees(inv, out);
+            }
+            collect_callees(decreases, out);
+            collect_callees(cond, out);
+            collect_callees(body, out);
         }
     }
 }
