@@ -876,6 +876,7 @@ def run_part2(
         "-Wall",
         "-Wextra",
         "-Werror",
+        "-Wno-tautological-compare",
         "-I",
         str(runtime_inc),
         "-I",
