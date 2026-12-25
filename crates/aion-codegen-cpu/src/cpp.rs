@@ -1274,7 +1274,7 @@ fn emit_stmt(
             let val_cpp = emit_expr(ctx, fn_id, tier, val, env)?;
             if let Some(idx_expr) = index {
                 let idx_cpp = emit_expr(ctx, fn_id, tier, idx_expr, env)?;
-                let check = matches!(tier, CodegenTier::Tier2FuzzSanitized);
+                let check = !ctx.opts.bounds_proved_nodes.contains(fn_id);
                 let _ = writeln!(
                     out,
                     "{pad}aion_rt::index_set<{check}>({lhs}, static_cast<std::size_t>({idx_cpp}), {val_cpp});"
@@ -1995,7 +1995,7 @@ fn emit_expr(
         Expr::IndexGet { base, index, .. } => {
             let base_cpp = emit_expr(ctx, fn_id, tier, base, env)?;
             let idx_cpp = emit_expr(ctx, fn_id, tier, index, env)?;
-            let check = matches!(tier, CodegenTier::Tier2FuzzSanitized);
+            let check = !ctx.opts.bounds_proved_nodes.contains(fn_id);
             Ok(format!(
                 "aion_rt::index_get<{check}>({base_cpp}, static_cast<std::size_t>({idx_cpp}))"
             ))
@@ -2015,7 +2015,7 @@ fn emit_expr(
             let val_cpp = emit_expr(ctx, fn_id, tier, val, env)?;
             let assign_stmt = if let Some(idx_expr) = index {
                 let idx_cpp = emit_expr(ctx, fn_id, tier, idx_expr, env)?;
-                let check = matches!(tier, CodegenTier::Tier2FuzzSanitized);
+                let check = !ctx.opts.bounds_proved_nodes.contains(fn_id);
                 format!(
                     "aion_rt::index_set<{check}>({lhs}, static_cast<std::size_t>({idx_cpp}), {val_cpp});"
                 )
@@ -2603,7 +2603,7 @@ fn emit_simd_lane_op(
     };
 
     let elem_cpp = cpp_type(elem_type);
-    let check_bounds = matches!(tier, CodegenTier::Tier2FuzzSanitized);
+    let check_bounds = !ctx.opts.bounds_proved_nodes.contains(fn_id);
 
     match op {
         "vsplat" => {
