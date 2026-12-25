@@ -15,7 +15,7 @@
 | `T07` | 7 | `docs/research/01_token_density_and_llguidance.md` | research | minor | spec:green |
 | `T08` | 8 | `docs/research/02_esbmc_compositional_benchmarks.md` | research | minor | spec:green |
 | `T09` | 9 | `docs/brainstorms/01_silicon_variants_and_residency.md` | brainstorm | minor | spec:green |
-| `T10` | 10 | `docs/rfcs/RFC-001_canonical_ast_and_containers.md` | rfc | major | awaiting:/approve |
+| `T10` | 10 | `docs/rfcs/RFC-001_canonical_ast_and_containers.md` | rfc | major | spec:green |
 | `T11` | 11 | `docs/rfcs/RFC-002_memory_model_and_shadow_borrow.md` | rfc | major | pending |
 | `T12` | 12 | `docs/rfcs/RFC-003_verification_calculus_and_effects.md` | rfc | major | pending |
 | `T13` | 13 | `docs/rfcs/RFC-004_projections_and_advisory_diffs.md` | rfc | major | pending |
@@ -29,11 +29,11 @@
 | `#21` | 21 | `docs/specs/SPEC-STENCIL-FMT.md` | spec | minor | spec:green |
 | `#22` | 22 | `docs/brainstorms/03_arm64_sve2_backend.md` | spec | minor | spec:green |
 | `#23` | 23 | `docs/brainstorms/04_gpu_hybrid_work_split.md` | spec | minor | spec:green |
-| `T24` | 24 | `docs/rfcs/RFC-010_complete_language_syntax_and_grammar.md` | rfc | major | awaiting:/approve |
-| `T25` | 25 | `docs/specs/SPEC-001_complete_ast_nodes_and_op_catalog.md` | rfc | major | awaiting:/approve |
-| `T26` | 26 | `docs/specs/SPEC-002_syntax_extensibility_and_epoch_evolution.md` | rfc | major | awaiting:/approve |
+| `T24` | 24 | `docs/rfcs/RFC-010_complete_language_syntax_and_grammar.md` | rfc | major | spec:green |
+| `T25` | 25 | `docs/specs/SPEC-001_complete_ast_nodes_and_op_catalog.md` | rfc | major | spec:green |
+| `T26` | 26 | `docs/specs/SPEC-002_syntax_extensibility_and_epoch_evolution.md` | rfc | major | spec:green |
 | `T27` | 27 | `docs/research/03_canonical_braced_and_tuple_codec.md` | research | minor | spec:green |
-| `T28` | 28 | `docs/rfcs/RFC-011_c1t_cc_codec_and_safety_syntax.md` | rfc | major | awaiting:/approve |
+| `T28` | 28 | `docs/rfcs/RFC-011_c1t_cc_codec_and_safety_syntax.md` | rfc | major | spec:green |
 | `T29` | 29 | `docs/research/04_syntax_safety_and_missing_constructs.md` | research | minor | spec:green |
 | `#30` | 30 | `docs/rfcs/RFC-012_const_tables_and_unit_newtypes.md` | rfc | major | pending |
 | `#31` | 31 | `docs/rfcs/RFC-013_control_flow_return_try_and_loop_proofs.md` | rfc | major | pending |
