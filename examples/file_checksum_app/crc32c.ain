@@ -1,0 +1,13 @@
+@epoch(1)
+@intent("Compute Castagnoli CRC32C checksum over byte slice prefix of length n")
+@provenance(human,1,aion.codec)
+@effects(pure)
+@fp(strict)
+fn codec.crc32c(data:Slice<u8>,n:u32)->out:u32{
+  let mut c:u32=u32(4294967295);
+  for i:u32 in u32(0)..n{
+    let byte_val:u8=data[i]:u8;
+    set c=codec.crc32c_byte(c,byte_val);
+  }
+  return alu::xor<u32>(c,u32(4294967295));
+}
