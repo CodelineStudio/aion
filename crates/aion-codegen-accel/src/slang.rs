@@ -61,11 +61,7 @@ pub fn emit_slang(nodes: &[TopNode], source_name: &str) -> Result<String, AionDi
             {
                 emit_slang_scalar_fn(&mut out, f)?;
             } else {
-                return Err(accel_diag(
-                    "E_ACCEL_UNSUPPORTED_KERNEL",
-                    &f.id,
-                    "kernel_pattern_not_supported_on_slang",
-                ));
+                let _ = writeln!(out, "// skipped non-Slang node: {}", f.id);
             }
             out.push('\n');
         }

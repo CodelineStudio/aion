@@ -808,8 +808,12 @@ fn emit_cpp_alu(op: &str, ty: &Type, a: &[String], overflow: Option<&str>) -> Op
                 Some(format!("static_cast<{ct}>(({}) {sym} ({}))", a[0], a[1]))
             }
         }
-        "div" if a.len() == 2 => Some(format!("static_cast<{ct}>(({}) / ({}))", a[0], a[1])),
-        "rem" | "mod" if a.len() == 2 => Some(format!("static_cast<{ct}>(({}) % ({}))", a[0], a[1])),
+        "div" | "div_u" | "div_s" if a.len() == 2 => {
+            Some(format!("static_cast<{ct}>(({}) / ({}))", a[0], a[1]))
+        }
+        "rem" | "mod" | "rem_u" | "rem_s" if a.len() == 2 => {
+            Some(format!("static_cast<{ct}>(({}) % ({}))", a[0], a[1]))
+        }
         "neg" if a.len() == 1 => {
             if overflow == Some("wrap") && is_int_type(ty) {
                 let ut = unsigned_arith_type(ty);
@@ -924,28 +928,33 @@ inline AionVec<T, L> aion_vsplat(T x) {\n\
 }\n\
 template <typename T, std::size_t L>\n\
 inline AionVec<T, L> aion_vload(AionSlice<T> s, std::size_t idx) {\n\
+    if (s.ptr == nullptr || idx > s.len || L > s.len - idx) { std::fprintf(stderr, \"simd bounds violation\\n\"); std::abort(); }\n\
     AionVec<T, L> r{};\n\
     for (std::size_t i = 0; i < L; ++i) r.data[i] = s.ptr[idx + i];\n\
     return r;\n\
 }\n\
 template <typename T, std::size_t L>\n\
 inline AionVec<T, L> aion_vload(AionSliceMut<T> s, std::size_t idx) {\n\
+    if (s.ptr == nullptr || idx > s.len || L > s.len - idx) { std::fprintf(stderr, \"simd bounds violation\\n\"); std::abort(); }\n\
     AionVec<T, L> r{};\n\
     for (std::size_t i = 0; i < L; ++i) r.data[i] = s.ptr[idx + i];\n\
     return r;\n\
 }\n\
 template <typename T, std::size_t L, std::size_t N>\n\
 inline AionVec<T, L> aion_vload(const std::array<T, N>& a, std::size_t idx) {\n\
+    if (idx > N || L > N - idx) { std::fprintf(stderr, \"simd bounds violation\\n\"); std::abort(); }\n\
     AionVec<T, L> r{};\n\
     for (std::size_t i = 0; i < L; ++i) r.data[i] = a[idx + i];\n\
     return r;\n\
 }\n\
 template <typename T, std::size_t L>\n\
 inline void aion_vstore(AionSliceMut<T> s, std::size_t idx, const AionVec<T, L>& v) {\n\
+    if (s.ptr == nullptr || idx > s.len || L > s.len - idx) { std::fprintf(stderr, \"simd bounds violation\\n\"); std::abort(); }\n\
     for (std::size_t i = 0; i < L; ++i) s.ptr[idx + i] = v.data[i];\n\
 }\n\
 template <typename T, std::size_t L, std::size_t N>\n\
 inline void aion_vstore(std::array<T, N>& a, std::size_t idx, const AionVec<T, L>& v) {\n\
+    if (idx > N || L > N - idx) { std::fprintf(stderr, \"simd bounds violation\\n\"); std::abort(); }\n\
     for (std::size_t i = 0; i < L; ++i) a[idx + i] = v.data[i];\n\
 }\n\
 template <typename T, std::size_t L, bool Wrap = false>\n\

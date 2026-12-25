@@ -72,7 +72,11 @@ pub fn emit_cuda(nodes: &[TopNode], source_name: &str) -> Result<String, AionDia
 
     for node in nodes {
         if let TopNode::Fn(f) = node {
-            validate_cuda_fn(f)?;
+            if validate_cuda_fn(f).is_err() {
+                let _ = writeln!(out, "// skipped non-GPU node: {}", f.id);
+                out.push('\n');
+                continue;
+            }
             let _ = writeln!(out, "// @node {}", f.id);
             if f.id == "vec.dot_f32" && is_vec_dot_f32_sig(f) {
                 emit_vec_dot_f32_kernel(&mut out);
@@ -1138,7 +1142,7 @@ fn cuda_scalar_lit(lit: &ScalarLit) -> String {
             if v.is_finite() {
                 format!("{v:?}f")
             } else {
-                format!("__uint_as_float(UINT32_C({bits}))")
+                format!("([]() -> float {{ std::uint32_t __b = UINT32_C({bits}); float __f; memcpy(&__f, &__b, sizeof(__f)); return __f; }}())")
             }
         }
         ScalarLit::F64Bits(bits) => {
@@ -1146,7 +1150,7 @@ fn cuda_scalar_lit(lit: &ScalarLit) -> String {
             if v.is_finite() {
                 format!("{v:?}")
             } else {
-                format!("__longlong_as_double(static_cast<long long>(UINT64_C({bits})))")
+                format!("([]() -> double {{ std::uint64_t __b = UINT64_C({bits}); double __f; memcpy(&__f, &__b, sizeof(__f)); return __f; }}())")
             }
         }
         ScalarLit::Bool(true) => "true".to_owned(),

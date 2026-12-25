@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //! `aion` CLI & MCP server entry point (`v0.2` Wave 3).
 
+#![recursion_limit = "256"]
+
 mod mcp;
 
 use std::collections::BTreeMap;

@@ -731,7 +731,11 @@ fn validate_scalar_lit(val: &Value, ctx: &str) -> Result<(), String> {
     let ty = req_str(obj, "t", ctx)?;
     if INT_SCALAR_TAGS.contains(&ty) {
         check_keys(obj, ctx, &["t", "v"], &[], &[])?;
-        req_i64(obj, "v", ctx)?;
+        if ty.starts_with('u') {
+            req_u64(obj, "v", ctx)?;
+        } else {
+            req_i64(obj, "v", ctx)?;
+        }
         Ok(())
     } else if FLOAT_SCALAR_TAGS.contains(&ty) {
         check_keys(obj, ctx, &["t", "b"], &[], &[])?;
@@ -1384,9 +1388,31 @@ fn enforce_module_specialist_lock(
     old_nodes: &[TopNode],
     new_nodes: &[TopNode],
 ) -> Result<(), String> {
+    let mut old_seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for node in old_nodes {
+        if !old_seen.insert(node.id()) {
+            return Err(AionDiagnostic {
+                error_code: "DUPLICATE_NODE_ID".to_owned(),
+                node_id: node.id().to_owned(),
+                violated_clause_idx: 0,
+                minimal_counterexample_inputs: Value::Null,
+                suggested_ast_repair_op: "deduplicate_nodes".to_owned(),
+            }
+            .to_json_capped());
+        }
+    }
     let mut new_map: BTreeMap<&str, &TopNode> = BTreeMap::new();
     for node in new_nodes {
-        new_map.insert(node.id(), node);
+        if new_map.insert(node.id(), node).is_some() {
+            return Err(AionDiagnostic {
+                error_code: "DUPLICATE_NODE_ID".to_owned(),
+                node_id: node.id().to_owned(),
+                violated_clause_idx: 0,
+                minimal_counterexample_inputs: Value::Null,
+                suggested_ast_repair_op: "deduplicate_nodes".to_owned(),
+            }
+            .to_json_capped());
+        }
     }
     for old_node in old_nodes {
         let Some(new_node) = new_map.get(old_node.id()) else {

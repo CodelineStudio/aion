@@ -896,12 +896,12 @@ fn emit_simd_lane_op(
     match op {
         "vsplat" if a.len() == 1 => format!("[{}; {lanes}]", a[0]),
         "vload" if a.len() == 2 => format!(
-            "{{ let __idx = ({}) as usize; core::array::from_fn::<{rty}, {lanes}, _>(|__k| ({})[__idx + __k]) }}",
-            a[1], a[0]
+            "{{ let __base: &[{rty}] = &({}); let __idx = ({}) as usize; assert!(__idx <= __base.len() && {lanes}usize <= __base.len() - __idx); core::array::from_fn::<{rty}, {lanes}, _>(|__k| __base[__idx + __k]) }}",
+            a[0], a[1]
         ),
         "vstore" if a.len() == 3 => format!(
-            "{{ let __dst: &mut [{rty}] = &mut *({}); let __idx = ({}) as usize; let __v: {lane_ty} = {}; for __k in 0..{lanes}usize {{ __dst[__idx + __k] = __v[__k]; }} }}",
-            a[0], a[1], a[2]
+            "{{ let __idx = ({}) as usize; let __v: {lane_ty} = {}; let __dst: &mut [{rty}] = &mut *({}); assert!(__idx <= __dst.len() && {lanes}usize <= __dst.len() - __idx); for __k in 0..{lanes}usize {{ __dst[__idx + __k] = __v[__k]; }} }}",
+            a[1], a[2], a[0]
         ),
         "vadd" | "vsub" | "vmul" | "vmin" | "vmax" if a.len() == 2 => {
             let scalar_op = match op {
