@@ -1318,6 +1318,21 @@ fn list_tools() -> Value {
                 },
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "aion_route_module",
+            "description": "Analyze AION C1t_cc source with the deterministic Roofline CPU/GPU router (AVX-512 vs RTX 5090 sm_120).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["source"],
+                "properties": {
+                    "source": { "type": "string" },
+                    "working_set_bytes": { "type": "integer", "minimum": 0 },
+                    "residency": { "enum": ["host", "vram", "cold"] },
+                    "gpu_saturated": { "type": "boolean" }
+                },
+                "additionalProperties": false
+            }
         }
     ])
 }
@@ -1341,6 +1356,7 @@ fn handle_tools_call(req_id: Value, params: &Value) -> Value {
         "aion_decode_b2" => tool_decode_b2(args),
         "aion_emit_view" => tool_emit_view(args),
         "aion_query_idioms" => tool_query_idioms(args),
+        "aion_route_module" => tool_route_module(args),
         other => {
             return jsonrpc_error(req_id, -32602, &format!("unknown tool: {other}"));
         }
@@ -1580,6 +1596,48 @@ fn tool_query_idioms(args: &Value) -> Result<String, String> {
         extra_path.map(std::path::Path::new),
     );
     serde_json::to_string_pretty(&entries).map_err(|e| format!("serialize error: {e}"))
+}
+
+fn tool_route_module(args: &Value) -> Result<String, String> {
+    let src = args
+        .get("source")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing string argument 'source'".to_owned())?;
+    let working_set_bytes = match args.get("working_set_bytes") {
+        None | Some(Value::Null) => 1_048_576,
+        Some(v) => v.as_u64().ok_or_else(|| {
+            "argument 'working_set_bytes' must be a non-negative integer".to_owned()
+        })?,
+    };
+    let residency = match args.get("residency") {
+        None | Some(Value::Null) => aion_codegen_accel::Residency::Host,
+        Some(v) => match v.as_str() {
+            Some("host") => aion_codegen_accel::Residency::Host,
+            Some("vram") => aion_codegen_accel::Residency::Vram,
+            Some("cold") => aion_codegen_accel::Residency::Cold,
+            _ => {
+                return Err(
+                    "invalid argument 'residency' (expected \"host\", \"vram\", or \"cold\")"
+                        .to_owned(),
+                );
+            }
+        },
+    };
+    let gpu_saturated = match args.get("gpu_saturated") {
+        None | Some(Value::Null) => false,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| "argument 'gpu_saturated' must be a boolean".to_owned())?,
+    };
+
+    let nodes = parse_aion_module(src).map_err(|d| d.to_json_capped())?;
+    let decisions =
+        aion_codegen_accel::route_module(&nodes, working_set_bytes, residency, gpu_saturated);
+    serde_json::to_string(&json!({
+        "ok": true,
+        "decisions": decisions,
+    }))
+    .map_err(|e| format!("serialize error: {e}"))
 }
 
 fn collect_node_hashes(nodes: &[TopNode]) -> Vec<Value> {
@@ -1929,6 +1987,7 @@ fn math.safe_inc(x:i32)->out:i32{
             .iter()
             .filter_map(|t| t["name"].as_str())
             .collect();
+        assert_eq!(tools.len(), 9);
         for expected in [
             "aion_schema",
             "aion_parse_and_hash",
@@ -1938,6 +1997,7 @@ fn math.safe_inc(x:i32)->out:i32{
             "aion_decode_b2",
             "aion_emit_view",
             "aion_query_idioms",
+            "aion_route_module",
         ] {
             assert!(names.contains(&expected), "missing tool {expected}");
         }
@@ -2014,5 +2074,91 @@ fn math.safe_inc(x:i32)->out:i32{
         }))
         .expect("invalid decode returns response");
         assert_eq!(err_resp["result"]["isError"], true);
+    }
+
+    #[test]
+    fn mcp_routes_module_via_roofline() {
+        let compute_src = "\
+@epoch(1)
+@intent(\"Apply 3-stage Horner polynomial in place\")
+@provenance(human,1,aion.init)
+@effects(mem.arg_mut)
+@fp(strict)
+fn math.poly3_f32(dst:SliceMut<f32>,n:u32,scale:f32,bias:f32)->out:u32{
+  for i:u32 in u32(0)..n{
+    let x:f32=dst[i]:f32;
+    let y:f32=alu::fma<f32>(x,scale,bias)[rounding=rn];
+    let z:f32=alu::fma<f32>(y,scale,bias)[rounding=rn];
+    let w:f32=alu::fma<f32>(z,scale,bias)[rounding=rn];
+    set dst[i]=w;
+  }
+  return n;
+}
+";
+        // Defaults: working_set_bytes=1048576, residency="host", gpu_saturated=false.
+        let gpu_resp = handle_jsonrpc_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 301,
+            "method": "tools/call",
+            "params": {
+                "name": "aion_route_module",
+                "arguments": { "source": compute_src }
+            }
+        }))
+        .expect("tools/call aion_route_module returns response");
+        assert_eq!(gpu_resp["result"]["isError"], false);
+        let gpu_text = gpu_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text content");
+        let gpu_json: Value = serde_json::from_str(gpu_text).expect("valid route json");
+        assert_eq!(gpu_json["ok"], true);
+        let gpu_decisions = gpu_json["decisions"].as_array().expect("decisions array");
+        assert_eq!(gpu_decisions.len(), 1);
+        assert_eq!(gpu_decisions[0]["node_id"], "math.poly3_f32");
+        assert_eq!(gpu_decisions[0]["working_set_bytes"], 1_048_576);
+        assert_eq!(gpu_decisions[0]["residency"], "Host");
+        assert_eq!(gpu_decisions[0]["gpu_saturated"], false);
+        assert_eq!(gpu_decisions[0]["recommended"], "CudaSm120");
+
+        let sat_resp = handle_jsonrpc_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 302,
+            "method": "tools/call",
+            "params": {
+                "name": "aion_route_module",
+                "arguments": {
+                    "source": compute_src,
+                    "working_set_bytes": 1_048_576,
+                    "residency": "host",
+                    "gpu_saturated": true
+                }
+            }
+        }))
+        .expect("tools/call aion_route_module saturated returns response");
+        assert_eq!(sat_resp["result"]["isError"], false);
+        let sat_text = sat_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text content");
+        let sat_json: Value = serde_json::from_str(sat_text).expect("valid route json");
+        assert_eq!(sat_json["ok"], true);
+        let sat_decisions = sat_json["decisions"].as_array().expect("decisions array");
+        assert_eq!(sat_decisions.len(), 1);
+        assert_eq!(sat_decisions[0]["gpu_saturated"], true);
+        assert_eq!(sat_decisions[0]["recommended"], "CpuAvx512");
+
+        let bad_resp = handle_jsonrpc_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 303,
+            "method": "tools/call",
+            "params": {
+                "name": "aion_route_module",
+                "arguments": {
+                    "source": compute_src,
+                    "residency": "invalid"
+                }
+            }
+        }))
+        .expect("invalid residency returns error response");
+        assert_eq!(bad_resp["result"]["isError"], true);
     }
 }

@@ -5,6 +5,12 @@ This project adheres to [Semantic Versioning](https://semver.org/) under the AIO
 
 ## [Unreleased]
 
+### Wave 17 — Strict Elementwise `f32` Auto-SIMD, Roofline `aion route` & Zstd+CRC32C Archive App (`a37ca3f`)
+- **Strict Elementwise `f32` Auto-SIMD (`crates/aion-codegen-cpu/src/cpp.rs`, `9dacda7`, `#117`):** Lowered pure scalar elementwise `f32` loops (`add|sub|mul|div|min|max|fma|abs|sqrt|neg`) with dominating bounds-check hoisting and `#pragma clang loop vectorize(enable)` strictly preserving IEEE-754 order even under `@fp(strict)`/Tier-2: `saxpy` **`121.8 GB/s`** (**`max_err=0.0`**).
+- **Deterministic Roofline Router & `aion route` CLI (`crates/aion-codegen-accel/src/roofline.rs`, `crates/aion-mcp/src/main.rs`, `43ea797`, `#118`):** Added static arithmetic-intensity + residency-aware CPU/GPU routing (`Threadripper 7960X` AVX-512 vs `RTX 5090 sm_120`, FFI pinned to `Scalar`, cold/saturated fallback) wired to `aion route <file.aion> [--bytes=<N>] [--residency=host|vram|cold] [--gpu-saturated]`.
+- **Zstd+CRC32C+C++ IO Archive Round-Trip App (`tools/benchmarks/archive_roundtrip_app_check.py`, `f915771`, `#119`):** Verified real compress → decompress → AION CRC32C capsule + `aion_cpp_io.hpp` + `libzstd 1.5.5` round-trip bit-exact on `docs/ROADMAP.md` (`0xde6fdadb`), `CHANGELOG.md` (`0x6c922d1e`), and RFC3720 `"123456789"` (`0xe3069283`).
+- **Docs, Pipeline & Verification (`f915771`, `a37ca3f`, `#120`):** Synced Wave 16 docs and committed `tools/pipeline/phase_b_wave17_workflow.py`; **`108 / 108` tests PASS**, zero warnings.
+
 ### Wave 16 — Auto Tier-1 `@fp(reassociative)` AVX-512 Dot, Multi-File Checksum App & Live MCP + Subword `llguidance` (`6f850fc`)
 - **Auto Tier-1 `@fp(reassociative)` Dot SIMD (`crates/aion-codegen-cpu/src/cpp.rs`, `94e0643`, `#112`):** Lowered canonical scalar `f32` dot-product loops to 16-lane `AVX-512` (`vload`/`vfma`/`vreduce_add` + scalar tail) strictly under `Tier1SmtProved && @fp(reassociative)` (preserving IEEE-754 order under `@fp(strict)` and Tier-2): **`20.91×`** speedup (**`3,865.4 → 184.9 ns`**, `abs_err 7.63e-05`).
 - **Multi-File C++ IO Checksum App (`examples/file_checksum_app/`, `tools/benchmarks/file_checksum_app_check.py`, `099b6ce`, `6f850fc`, `#113`):** Built multi-file `.aim`/`.ain` CRC32C capsule consuming inherited C++23 `aion_cpp_io.hpp`, verified bit-exact vs Python (**`0xa4bc7b44`**, warm **`2.767 ms`**), and moved `dlclose` after `printf` to prevent use-after-`dlclose`.
