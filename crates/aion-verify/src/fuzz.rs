@@ -80,7 +80,7 @@ fn is_fuzzable_slice(ty: &Type) -> bool {
     matches!(
         ty,
         Type::Slice { elem } | Type::SliceMut { elem }
-            if matches!(elem.as_ref(), Type::F32 | Type::U32)
+            if matches!(elem.as_ref(), Type::F32 | Type::U32 | Type::U8)
     )
 }
 
@@ -1226,6 +1226,16 @@ static const std::array<double, 11> kF64Seeds = {\n\
             buf[i] = static_cast<std::uint32_t>(xorshift64(rng) % UINT64_C(1024));\n\
         }\n\
     }\n\
+}\n\n\
+[[maybe_unused]] static inline void fill_slice_u8(std::vector<std::uint8_t>& buf, std::uint32_t iter, std::uint32_t param_idx, std::uint64_t& rng) {\n\
+    const std::uint32_t mode = (iter + param_idx) % 3u;\n\
+    for (std::size_t i = 0; i < buf.size(); ++i) {\n\
+        if (mode == 0u) {\n\
+            buf[i] = static_cast<std::uint8_t>(kIntSeeds[(iter + i + param_idx) % kIntSeeds.size()] & UINT64_C(0xFF));\n\
+        } else {\n\
+            buf[i] = static_cast<std::uint8_t>(xorshift64(rng) & UINT64_C(0xFF));\n\
+        }\n\
+    }\n\
 }\n\n",
     );
 }
@@ -1266,6 +1276,7 @@ fn emit_fuzz_main(
                 let (ct, fill_fn) = match elem.as_ref() {
                     Type::F32 => ("float", "fill_slice_f32"),
                     Type::U32 => ("std::uint32_t", "fill_slice_u32"),
+                    Type::U8 => ("std::uint8_t", "fill_slice_u8"),
                     _ => return None,
                 };
                 out.push_str(&format!("        std::vector<{ct}> __buf_{idx}(__slice_len);\n"));
@@ -1279,6 +1290,7 @@ fn emit_fuzz_main(
                 let (ct, fill_fn) = match elem.as_ref() {
                     Type::F32 => ("float", "fill_slice_f32"),
                     Type::U32 => ("std::uint32_t", "fill_slice_u32"),
+                    Type::U8 => ("std::uint8_t", "fill_slice_u8"),
                     _ => return None,
                 };
                 out.push_str(&format!("        std::vector<{ct}> __buf_{idx}(__slice_len);\n"));
