@@ -19,7 +19,7 @@
 | `T11` | 11 | `docs/rfcs/RFC-002_memory_model_and_shadow_borrow.md` | rfc | major | spec:green |
 | `T12` | 12 | `docs/rfcs/RFC-003_verification_calculus_and_effects.md` | rfc | major | pending |
 | `T13` | 13 | `docs/rfcs/RFC-004_projections_and_advisory_diffs.md` | rfc | major | spec:green |
-| `T14` | 14 | `docs/rfcs/RFC-005_mcp_roles_and_diagnostics.md` | rfc | minor | pending |
+| `T14` | 14 | `docs/rfcs/RFC-005_mcp_roles_and_diagnostics.md` | rfc | minor | spec:green |
 | `T15` | 15 | `docs/rfcs/RFC-006_cpp_bridge_and_assimilation.md` | rfc | major | pending |
 | `T16` | 16 | `docs/rfcs/RFC-007_silicon_capsules_and_heterogeneous_routing.md` | rfc | major | pending |
 | `T17` | 17 | `docs/brainstorms/02_evergreen_epochs_iree_hotswap.md` | brainstorm | minor | pending |
