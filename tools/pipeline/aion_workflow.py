@@ -250,6 +250,7 @@ async def converge_phase_a_card(client: VikunjaClient, manifest: dict, card: dic
         f"- Enforce all 11 Master Contracts (especially Contract 11: startup gate dynamic library discovery & Windows/POSIX multi-version/CRT isolation) "
         f"and WSL2 silicon constraints (`AION_CUDA_TEST_MEM_CAP_MB=1536`, `llvm-mca -mcpu=znver4`, `spirv-val`, `nvcc -ccbin /usr/bin/g++-13 -arch=sm_120`).\n"
         f"- If an underspecified subsystem would bloat the doc past 300 lines, emit it in `spawn_child_cards` instead of inline hacking.\n"
+        f"- When done, ALWAYS call your `finish` tool with the required JSON result.\n"
     )
     author_res = await agent(
         author_prompt,
@@ -275,7 +276,7 @@ async def converge_phase_a_card(client: VikunjaClient, manifest: dict, card: dic
                         critics[cname] = agent(
                             f"You are AION Specialist Critic ({cname}). Read `{ctx_bundle}` and `{REPO_ROOT / doc_rel}`.\n"
                             f"Apply this checklist strictly:\n{checklist}\n"
-                            f"Return PASS only if zero blocking issues remain and confidence >= {CONFIDENCE_FLOOR}.",
+                            f"Return PASS only if zero blocking issues remain and confidence >= {CONFIDENCE_FLOOR}. Always call your `finish` tool.",
                             schema=CRITIC_SCHEMA,
                             role=f"Critic {key}: {cname}",
                             type_name="research",
@@ -286,7 +287,7 @@ async def converge_phase_a_card(client: VikunjaClient, manifest: dict, card: dic
                     f"You are AION Adaptive Leaf Critic carrying ALL 4 checklists verbatim. Read `{ctx_bundle}` and `{REPO_ROOT / doc_rel}`.\n"
                     f"{COMBINED_CHECKLIST}\n"
                     f"Set `escalate_to_4x: true` if multi-domain soundness/ABI risk requires the full 4-specialist panel.\n"
-                    f"Return PASS only if zero blocking issues remain and confidence >= {CONFIDENCE_FLOOR}.",
+                    f"Return PASS only if zero blocking issues remain and confidence >= {CONFIDENCE_FLOOR}. Always call your `finish` tool.",
                     schema=CRITIC_SCHEMA,
                     role=f"Leaf Critic {key}",
                     type_name="research",
