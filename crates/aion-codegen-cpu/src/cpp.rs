@@ -1983,23 +1983,30 @@ fn emit_byte_copy_loop(
         );
         let _ = writeln!(
             out,
-            "{body_pad}    std::memmove({dst_cpp}.ptr + {db_v}, {src_cpp}.ptr + {sb_v}, {n_v});"
+            "{body_pad}    aion_rt::fast_copy_bytes({dst_cpp}.ptr + {db_v}, {src_cpp}.ptr + {sb_v}, {n_v});"
         );
         let _ = writeln!(out, "{body_pad}}} else {{");
+        let _ = writeln!(out, "{body_pad}    if (({db_v} - {sb_v}) == 1u) {{");
         let _ = writeln!(
             out,
-            "{body_pad}    for (std::size_t {i_v} = 0; {i_v} < {n_v}; ++{i_v}) {{"
+            "{body_pad}        std::memset({dst_cpp}.ptr + {db_v}, {dst_cpp}.ptr[{sb_v}], {n_v});"
+        );
+        let _ = writeln!(out, "{body_pad}    }} else {{");
+        let _ = writeln!(
+            out,
+            "{body_pad}        for (std::size_t {i_v} = 0; {i_v} < {n_v}; ++{i_v}) {{"
         );
         let _ = writeln!(
             out,
-            "{body_pad}        {dst_cpp}.ptr[{db_v} + {i_v}] = {src_cpp}.ptr[{sb_v} + {i_v}];"
+            "{body_pad}            {dst_cpp}.ptr[{db_v} + {i_v}] = {src_cpp}.ptr[{sb_v} + {i_v}];"
         );
+        let _ = writeln!(out, "{body_pad}        }}");
         let _ = writeln!(out, "{body_pad}    }}");
         let _ = writeln!(out, "{body_pad}}}");
     } else {
         let _ = writeln!(
             out,
-            "{body_pad}std::memmove({dst_cpp}.ptr + {db_v}, {src_cpp}.ptr + {sb_v}, {n_v});"
+            "{body_pad}aion_rt::fast_copy_bytes({dst_cpp}.ptr + {db_v}, {src_cpp}.ptr + {sb_v}, {n_v});"
         );
     }
 
@@ -3807,10 +3814,13 @@ mod tests {
         .expect("emit succeeds");
         assert!(cpp.contains("#include <cstring>"));
         assert!(!cpp.contains("aion_rt::vload"));
-        // 3 vectorized loops emit std::memmove; wrapping_skip must not.
-        assert_eq!(cpp.matches("std::memmove(").count(), 3);
-        // Self-copy RLE emits overlap guard + forward fallback loop.
+        // 3 vectorized loops emit aion_rt::fast_copy_bytes; wrapping_skip must not.
+        assert_eq!(cpp.matches("aion_rt::fast_copy_bytes(").count(), 3);
+        assert!(!cpp.contains("std::memmove("));
+        // Self-copy RLE emits overlap guard, offset==1 std::memset fast path, and forward fallback loop.
         assert!(cpp.contains("if (__aion_cp_db_2 <= __aion_cp_sb_2 || (__aion_cp_db_2 - __aion_cp_sb_2) >= __aion_cp_n_2)"));
+        assert!(cpp.contains("if ((__aion_cp_db_2 - __aion_cp_sb_2) == 1u)"));
+        assert!(cpp.contains("std::memset(dst.ptr + __aion_cp_db_2, dst.ptr[__aion_cp_sb_2], __aion_cp_n_2);"));
         assert!(cpp.contains("dst.ptr[__aion_cp_db_2 + __aion_cp_i_2] = dst.ptr[__aion_cp_sb_2 + __aion_cp_i_2];"));
         // Checked base+start overflow guards & null guards present.
         assert!(cpp.contains("src.ptr == nullptr || dst.ptr == nullptr"));
