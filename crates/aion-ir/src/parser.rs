@@ -2478,8 +2478,18 @@ fn contains_overflow_wrap(expr: &Expr) -> bool {
 }
 
 fn validate_module(nodes: &[TopNode]) -> Result<(), AionDiagnostic> {
+    let mut seen_ids: BTreeSet<&str> = BTreeSet::new();
     let mut enums: BTreeMap<&str, &EnumDecl> = BTreeMap::new();
     for node in nodes {
+        if !seen_ids.insert(node.id()) {
+            return Err(AionDiagnostic {
+                error_code: "DUPLICATE_NODE_ID".to_owned(),
+                node_id: node.id().to_owned(),
+                violated_clause_idx: 0,
+                minimal_counterexample_inputs: serde_json::Value::Null,
+                suggested_ast_repair_op: "deduplicate_top_node_id".to_owned(),
+            });
+        }
         if let TopNode::Enum(e) = node {
             enums.insert(e.id.as_str(), e);
         }

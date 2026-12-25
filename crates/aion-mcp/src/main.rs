@@ -146,6 +146,11 @@ fn run() -> Result<(), CliError> {
                 "usage: aion view <file.aion> --lang=cpp23|rust|cuda|slang [--tier=1|2]",
             )?;
             let (lang, tier) = parse_view_flags(&args[2..])?;
+            if tier == CodegenTier::Tier1SmtProved {
+                eprintln!(
+                    "warning: --tier=1 preview bypasses proof verification; use `aion build --verify` for sound Tier-1 emission"
+                );
+            }
             let nodes = load_module(file)?;
             let opts = CodegenOptions {
                 default_tier: tier,
