@@ -1,7 +1,7 @@
-# AION Benchmarks — v1.0 Preview (Waves 1–15)
+# AION Benchmarks — v1.0 Preview (Waves 1–16)
 
-**Scope:** Honest empirical snapshot through Wave 15 (`HEAD` `3f4b6bb`, **`101/101` tests PASS**, zero warnings).
-**Sources:** `docs/ROADMAP.md`, `CHANGELOG.md`, and `tools/benchmarks/*.py` (live Wave 4–15 runs; no extrapolated figures).
+**Scope:** Honest empirical snapshot through Wave 16 (`HEAD` `6f850fc`, **`102/102` tests PASS**, zero warnings).
+**Sources:** `docs/ROADMAP.md`, `CHANGELOG.md`, and `tools/benchmarks/*.py` (live Wave 4–16 runs; no extrapolated figures).
 **License:** `Apache-2.0 WITH LLVM-exception` | **Status:** Pre-`v1.0.0` preview (`v0.1`, `v0.2`, and `v0.4` GPU/JIT/CPU gates green).
 
 ---
@@ -26,7 +26,9 @@
 
 | Workload / Primitive | Wave | Measured Result | Notes |
 | :--- | :--- | :--- | :--- |
+| Auto Tier-1 `@fp(reassociative)` `f32` dot | 16 | **`20.91×`** (**`3,865.4 → 184.9 ns`**) | `abs_err 7.63e-05`; preserves scalar order on `@fp(strict)` / Tier-2 (`94e0643`) |
 | `vec.dot_f32_avx512` (`AVX-512` dot) | 4 | **`180.0 ns`** vs C++23 **`194.4 ns`** | Proved loop-index `AVX-512` codegen |
+| `file_checksum_app` (multi-file CRC32C) | 16 | **`0xa4bc7b44`**, warm **`2.767 ms`** | `.aim`/`.ain` + inherited C++23 `aion_cpp_io.hpp`, bit-exact vs Python (`6f850fc`) |
 | `crc32c_codec.aion` (framed CRC32C) | 5 | **`1M`** diff fuzz runs, **`4/4`** receipts | `ASan`/`UBSan` slice harness |
 | `lz4_scalar_clean.aion` — `repetitive_log` (`64 KiB`) | 15 | **`4,876.9 MB/s`** | Honest revert to `std::memmove` + `std::memset(offset==1)` (`3f4b6bb`, `+8.7%..+31.4%` vs branch tree) |
 | `lz4_scalar_clean.aion` — `json_text` (`64 KiB`) | 15 | **`2,544.3 MB/s`** | Wave 15 `std::memmove` + `std::memset(offset==1)` |
@@ -55,7 +57,7 @@
 | Cross-ISA ARM64 parity (`qemu-aarch64`) | `v0.4` (`T04`) | 9 | **`0-ULP`** bit-exact | Enforced `-ffp-contract=off` |
 | `mix.rs` loader hardening | `v0.1` (`T01`) | 5 / 8 | **PASS** | `O_NOFOLLOW`, `deny_unknown_fields`, traversal/symlink rejection |
 | `AoSoA8↔AoSoA16` live hot-swap | `v0.5` (`T05`) | 10 | **PASS** (zero-`unsafe` Rust) | `AoSoAState` migration + `EpochSwapController` |
-| Full workspace test suite | Waves 1–15 | 15 | **`101 / 101`** PASS | Zero compiler warnings (`3f4b6bb`, incl. Rust `copy_from_slice`/`copy_within`/`.fill()`, `minimodel-compile`, `std::memset(offset==1)`) |
+| Full workspace test suite | Waves 1–16 | 16 | **`102 / 102`** PASS | Zero compiler warnings (`6f850fc`, incl. auto `@fp(reassociative)` dot, multi-file checksum app, live `aion mcp`) |
 
 *Seeded bug categories (`seeded_bug_audit.py`):* `whitespace_bom_crlf`, `duplicate_and_naming`, `ast_depth_and_limits`, `effect_lattice_escapes`, `b2_schema_and_contract_tamper`, `mix_manifest_security`, `loop_safety_caps`, `live_esbmc_overflow`.
 
@@ -63,6 +65,8 @@
 
 | Area | Wave | Measured Result | Notes |
 | :--- | :--- | :--- | :--- |
+| `aion mcp` live JSON-RPC 2.0 round-trip | 16 | **`8` tools** PASS | `tools/benchmarks/llguidance_bpe_bench.py` (`5b72f4a`) |
+| `llguidance 1.11.0` synthetic subword | 16 | **`153` vs `269` tokens**, **`4.119 µs/token`** | `synthetic-json-subword` vocab (see Caveats) |
 | `aion schema --llg` generation | 7 | **`1.298 ms`** | Native `anyOf` JSON Schema for `llguidance 1.11.0` |
 | `llguidance 1.11.0` live `LLMatcher` | 8 | **`2.442 µs/token`** (`p99 13.841 µs`) | Byte-level `256+EOS` vocab (see Caveats) |
 | Compactness: `C1t_cc` vs `B2-obj` | 8 | `C1t_cc` **`2.43×` smaller** | `wave3_simd_gpu.aion` `fmt_clean` (`4/4`) |
@@ -94,6 +98,12 @@ python3 tools/benchmarks/lz4_corpus_bench.py --aion-bin "$AION_BIN" --strict-emp
 # Silicon Matrix: llvm-mca (-mcpu=znver4) & ARM64 QEMU 0-ULP parity
 python3 tools/benchmarks/silicon_matrix_check.py --aion-bin "$AION_BIN"
 
+# Live aion mcp JSON-RPC 2.0 (8 tools) + synthetic subword llguidance 1.11.0 bench
+python3 tools/benchmarks/llguidance_bpe_bench.py --aion-bin "$AION_BIN"
+
+# Multi-file AION CRC32C capsule + inherited C++23 IO check
+python3 tools/benchmarks/file_checksum_app_check.py --aion-bin "$AION_BIN"
+
 # Live llguidance 1.11.0 B2-obj schema compilation & token latency
 python3 tools/benchmarks/llguidance_b2_bench.py --aion-bin "$AION_BIN"
 
@@ -109,7 +119,7 @@ python3 tools/benchmarks/iree_minimodel_check.py --target-backend llvm-cpu --dri
 ## 4. Honest Gaps & Caveats
 
 - **Realistic LZ4 throughput is NOT `93%` of `liblz4`:** In Wave 15 (`3f4b6bb`), reverting the `fast_copy_bytes` branch tree back to `std::memmove` while keeping `std::memset(offset==1)` delivered **`4,876.9`/`2,544.3`/`2,993.8`/`48,789.9 MB/s`** (**`83.2%`** of `liblz4`, `+8.7%..+31.4%` vs branch tree). However, **`48,789.9 MB/s`** is incompressible copy passthrough, and the earlier **`93.1%`** (`12,622.7 MB/s`) comes solely from the highly compressible synthetic `big_clen=338` block.
-- **`llguidance` benchmark used a byte-level vocab, not `128k` BPE:** `llguidance_b2_bench.py` measured **`2.442 µs/token`** (`p99 13.841 µs`) with a minimal `256+EOS` byte tokenizer (`_ByteLevelGTok`). Real `128k` BPE vocabularies incur larger bitmask/pre-tokenizer costs (see Phase-A `docs/research/01_token_density_and_llguidance.md`).
+- **`llguidance` benchmarks did NOT use a `128k` pretrained BPE vocab:** `llguidance_b2_bench.py` measured **`2.442 µs/token`** (`p99 13.841 µs`) with a `256+EOS` byte tokenizer (`_ByteLevelGTok`), and `llguidance_bpe_bench.py` measured **`153` vs `269` tokens** (**`4.119 µs/token`**) with an explicitly synthetic JSON/B2-obj subword vocab (`synthetic-json-subword`). Real `128k` BPE vocabularies incur larger bitmask/pre-tokenizer costs (see Phase-A `docs/research/01_token_density_and_llguidance.md`).
 - **`IREE 3.15.0` tested a tiny synthetic kernel:** `iree_minimodel_check.py` ran a 2-op `tensor<4xf32>` linear scale (`2*x + 1`) on `llvm-cpu`/`local-task` — **not** a production neural network, quantized model, or GPU/Vulkan HAL target.
 - **GPU checks are partial under WSL2:** `Slang`/`SPIR-V` (`1,568 B`) is validated statically via `spirv-val` (no native Vulkan hardware throughput claim). RTX 5090 `cuda-sm120` validates numerical equivalence under `AION_CUDA_TEST_MEM_CAP_MB=1536`, not peak multi-GB bandwidth.
 - **C header import coverage is incremental:** `libzstd 1.5.5` imports **`19/66`** declarations (`ZSTD_compress`/`ZSTD_decompress` included, up from `12/66` in Wave 9); full API coverage remains open.

@@ -5,6 +5,12 @@ This project adheres to [Semantic Versioning](https://semver.org/) under the AIO
 
 ## [Unreleased]
 
+### Wave 16 — Auto Tier-1 `@fp(reassociative)` AVX-512 Dot, Multi-File Checksum App & Live MCP + Subword `llguidance` (`6f850fc`)
+- **Auto Tier-1 `@fp(reassociative)` Dot SIMD (`crates/aion-codegen-cpu/src/cpp.rs`, `94e0643`, `#112`):** Lowered canonical scalar `f32` dot-product loops to 16-lane `AVX-512` (`vload`/`vfma`/`vreduce_add` + scalar tail) strictly under `Tier1SmtProved && @fp(reassociative)` (preserving IEEE-754 order under `@fp(strict)` and Tier-2): **`20.91×`** speedup (**`3,865.4 → 184.9 ns`**, `abs_err 7.63e-05`).
+- **Multi-File C++ IO Checksum App (`examples/file_checksum_app/`, `tools/benchmarks/file_checksum_app_check.py`, `099b6ce`, `6f850fc`, `#113`):** Built multi-file `.aim`/`.ain` CRC32C capsule consuming inherited C++23 `aion_cpp_io.hpp`, verified bit-exact vs Python (**`0xa4bc7b44`**, warm **`2.767 ms`**), and moved `dlclose` after `printf` to prevent use-after-`dlclose`.
+- **Live `aion mcp` & Synthetic Subword `llguidance` (`tools/benchmarks/llguidance_bpe_bench.py`, `5b72f4a`, `#114`):** Verified live JSON-RPC 2.0 `aion mcp` (**`8`** tools) and `llguidance 1.11.0` with a synthetic JSON/B2-obj subword vocab (**`153` vs `269` tokens**, **`4.119 µs/token`**).
+- **Docs, Pipeline & Verification (`5b72f4a`, `6f850fc`, `#115`):** Synced Wave 15 docs and committed `tools/pipeline/phase_b_wave16_workflow.py`; **`102 / 102` tests PASS**, zero warnings.
+
 ### Wave 15 — Rust Auto-Copy Lowering, `aion minimodel-compile` & Honest `std::memmove` Revert (`3f4b6bb`)
 - **Honest `fast_copy_bytes` Revert & `std::memset(offset==1)` (`crates/aion-codegen-cpu/src/cpp.rs`, `f31b823`..`3f4b6bb`, `#107`):** Reverted the inline `fast_copy_bytes` branch tree back to `std::memmove` (`+8.7%..+31.4%` faster) while retaining automatic `std::memset` when self-slice `offset == 1`: `repetitive_log` **`4,876.9 MB/s`**, `json_text` **`2,544.3 MB/s`**, `mixed_telemetry` **`2,993.8 MB/s`**, and `incompressible` **`48,789.9 MB/s`** (**`83.2%`** of `liblz4`).
 - **Safe Rust Auto-Copy Lowering (`crates/aion-codegen-cpu/src/rust_emit.rs`, `6d36c8d`, `#108`):** Mirrored auto byte-copy loop lowering in zero-`unsafe` Rust 2024 using `copy_from_slice`, `copy_within`, and `.fill()` (`offset == 1` RLE) with forward fallback.
