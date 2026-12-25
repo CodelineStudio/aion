@@ -687,6 +687,13 @@ fn emit_stmt(
             body,
             ..
         } => {
+            if let Some(copy_loop) =
+                match_byte_copy_loop(var, ty, start, end, step.as_deref(), body, env)
+            {
+                return emit_byte_copy_loop(
+                    ctx, out, fn_id, tier, ty, start, end, &copy_loop, indent, env,
+                );
+            }
             let var_rs = mangle_var(var);
             let ty_rs = rs_type(ty, None);
             let start_rs = emit_expr(ctx, fn_id, tier, start, env)?;
@@ -2046,4 +2053,911 @@ fn is_rust_keyword(ident: &str) -> bool {
             | "virtual"
             | "yield"
     )
+}
+
+struct ByteCopyBase<'a> {
+    expr: &'a Expr,
+    add_ty: &'a Type,
+}
+
+struct ByteCopyLoop<'a> {
+    src_name: &'a str,
+    dst_name: &'a str,
+    src_base: Option<ByteCopyBase<'a>>,
+    dst_base: Option<ByteCopyBase<'a>>,
+}
+
+fn uint_const_val(expr: &Expr) -> Option<u64> {
+    match expr {
+        Expr::Lit(ScalarLit::U8(v)) => Some(*v as u64),
+        Expr::Lit(ScalarLit::U16(v)) => Some(*v as u64),
+        Expr::Lit(ScalarLit::U32(v)) => Some(*v as u64),
+        Expr::Lit(ScalarLit::U64(v)) => Some(*v),
+        _ => None,
+    }
+}
+
+fn is_u8_slice_or_mut(ty: &Type) -> bool {
+    matches!(ty, Type::Slice { elem } | Type::SliceMut { elem } if elem.as_ref() == &Type::U8)
+}
+
+fn is_u8_slice_mut(ty: &Type) -> bool {
+    matches!(ty, Type::SliceMut { elem } if elem.as_ref() == &Type::U8)
+}
+
+fn unwrap_single_seq(mut expr: &Expr) -> &Expr {
+    loop {
+        match expr {
+            Expr::Seq { stmts, tail: None } if stmts.len() == 1 => expr = &stmts[0],
+            Expr::Seq {
+                stmts,
+                tail: Some(t),
+            } if stmts.is_empty() => expr = t.as_ref(),
+            _ => return expr,
+        }
+    }
+}
+
+fn is_pure_copy_base_expr(
+    expr: &Expr,
+    var: &str,
+    src_name: &str,
+    dst_name: &str,
+    blocked_names: &[&str],
+    env: &[(String, Type)],
+) -> Option<Type> {
+    match expr {
+        Expr::Lit(
+            lit @ (ScalarLit::U8(_) | ScalarLit::U16(_) | ScalarLit::U32(_) | ScalarLit::U64(_)),
+        ) => Some(scalar_lit_type(lit)),
+        Expr::Ref(name) => {
+            if name == var
+                || name == src_name
+                || name == dst_name
+                || blocked_names.contains(&name.as_str())
+            {
+                return None;
+            }
+            let ty = env
+                .iter()
+                .rev()
+                .find(|(n, _)| n == name)
+                .map(|(_, t)| t.clone())?;
+            if is_unsigned_int_type(&ty) {
+                Some(ty)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn extract_base_plus_var<'a>(
+    expr: &'a Expr,
+    var: &str,
+    var_ty: &Type,
+    src_name: &str,
+    dst_name: &str,
+    blocked_names: &[&str],
+    env: &[(String, Type)],
+) -> Option<Option<ByteCopyBase<'a>>> {
+    if let Expr::Ref(name) = expr {
+        if name == var {
+            return Some(None);
+        }
+        return None;
+    }
+    let Expr::ScalarAlu {
+        op,
+        ty,
+        args,
+        overflow,
+        ..
+    } = expr
+    else {
+        return None;
+    };
+    if op != "add"
+        || args.len() != 2
+        || !is_unsigned_int_type(ty)
+        || !matches!(overflow.as_deref(), None | Some("trap"))
+        || int_bit_width(var_ty) > int_bit_width(ty)
+    {
+        return None;
+    }
+    let base_expr = if matches!(&args[0], Expr::Ref(r) if r == var) {
+        &args[1]
+    } else if matches!(&args[1], Expr::Ref(r) if r == var) {
+        &args[0]
+    } else {
+        return None;
+    };
+    let base_ty = is_pure_copy_base_expr(base_expr, var, src_name, dst_name, blocked_names, env)?;
+    if int_bit_width(&base_ty) > int_bit_width(ty) {
+        return None;
+    }
+    Some(Some(ByteCopyBase {
+        expr: base_expr,
+        add_ty: ty,
+    }))
+}
+
+fn resolve_copy_idx<'a>(idx: &'a Expr, idx_lets: &[(&'a str, &'a Expr)]) -> &'a Expr {
+    if let Expr::Ref(name) = idx {
+        if let Some((_, rhs)) = idx_lets.iter().rev().find(|(n, _)| *n == name.as_str()) {
+            return rhs;
+        }
+    }
+    idx
+}
+
+fn match_byte_copy_loop<'a>(
+    var: &str,
+    ty: &Type,
+    _start: &Expr,
+    _end: &Expr,
+    step: Option<&Expr>,
+    body: &'a Expr,
+    env: &[(String, Type)],
+) -> Option<ByteCopyLoop<'a>> {
+    if !is_unsigned_int_type(ty) {
+        return None;
+    }
+    if let Some(step_expr) = step {
+        if uint_const_val(step_expr) != Some(1) {
+            return None;
+        }
+    }
+
+    // Peel up to 2 leading immutable `let idx = alu::add(base, var)` bindings.
+    let mut cur = unwrap_single_seq(body);
+    let mut idx_lets: Vec<(&'a str, &'a Expr)> = Vec::new();
+    let mut blocked_names: Vec<&'a str> = Vec::new();
+    while idx_lets.len() < 2 {
+        let Expr::Let {
+            name,
+            is_mut: false,
+            ty: let_ty,
+            val,
+            body: next,
+        } = cur
+        else {
+            break;
+        };
+        if !is_unsigned_int_type(let_ty)
+            || name == var
+            || blocked_names.contains(&name.as_str())
+        {
+            break;
+        }
+        if !matches!(
+            val.as_ref(),
+            Expr::ScalarAlu { op, ty: alu_ty, args, overflow, .. }
+                if op == "add"
+                    && args.len() == 2
+                    && is_unsigned_int_type(alu_ty)
+                    && matches!(overflow.as_deref(), None | Some("trap"))
+        ) {
+            break;
+        }
+        idx_lets.push((name.as_str(), val.as_ref()));
+        blocked_names.push(name.as_str());
+        cur = unwrap_single_seq(next);
+    }
+
+    // Match Form 1 (`let tmp: u8 = src[src_idx]: u8; set dst[dst_idx] = tmp;`)
+    // or Form 2 (`set dst[dst_idx] = src[src_idx]: u8;`).
+    let (src_name, src_idx_raw, dst_name, dst_idx_raw, tmp_name) = match cur {
+        Expr::Let {
+            name: tmp,
+            is_mut: false,
+            ty: tmp_ty,
+            val,
+            body: next,
+        } if *tmp_ty == Type::U8 => {
+            let Expr::IndexGet {
+                base,
+                index,
+                elem_type,
+            } = val.as_ref()
+            else {
+                return None;
+            };
+            if *elem_type != Type::U8 {
+                return None;
+            }
+            let Expr::Ref(src_name) = base.as_ref() else {
+                return None;
+            };
+            let Expr::SetMut {
+                target: dst_name,
+                field: None,
+                index: Some(dst_idx),
+                val: set_val,
+                body: set_body,
+            } = unwrap_single_seq(next)
+            else {
+                return None;
+            };
+            if !matches!(set_val.as_ref(), Expr::Ref(r) if r == tmp)
+                || !matches!(unwrap_single_seq(set_body), Expr::Unit)
+            {
+                return None;
+            }
+            (
+                src_name.as_str(),
+                index.as_ref(),
+                dst_name.as_str(),
+                dst_idx.as_ref(),
+                Some(tmp.as_str()),
+            )
+        }
+        Expr::SetMut {
+            target: dst_name,
+            field: None,
+            index: Some(dst_idx),
+            val,
+            body: set_body,
+        } => {
+            if !matches!(unwrap_single_seq(set_body), Expr::Unit) {
+                return None;
+            }
+            let Expr::IndexGet {
+                base,
+                index,
+                elem_type,
+            } = val.as_ref()
+            else {
+                return None;
+            };
+            if *elem_type != Type::U8 {
+                return None;
+            }
+            let Expr::Ref(src_name) = base.as_ref() else {
+                return None;
+            };
+            (
+                src_name.as_str(),
+                index.as_ref(),
+                dst_name.as_str(),
+                dst_idx.as_ref(),
+                None,
+            )
+        }
+        _ => return None,
+    };
+
+    if src_name == var || dst_name == var {
+        return None;
+    }
+    if blocked_names.contains(&src_name) || blocked_names.contains(&dst_name) {
+        return None;
+    }
+    if let Some(tmp) = tmp_name {
+        if tmp == var
+            || tmp == src_name
+            || tmp == dst_name
+            || blocked_names.contains(&tmp)
+        {
+            return None;
+        }
+        blocked_names.push(tmp);
+    }
+
+    let src_ty = env
+        .iter()
+        .rev()
+        .find(|(n, _)| n == src_name)
+        .map(|(_, t)| t)?;
+    let dst_ty = env
+        .iter()
+        .rev()
+        .find(|(n, _)| n == dst_name)
+        .map(|(_, t)| t)?;
+    if !is_u8_slice_or_mut(src_ty) || !is_u8_slice_mut(dst_ty) {
+        return None;
+    }
+
+    // Every peeled index `let` must actually be consumed by `src_idx_raw` or `dst_idx_raw`
+    // so an unused trapping `alu::add` is never silently elided.
+    for (let_name, _) in &idx_lets {
+        let used = matches!(src_idx_raw, Expr::Ref(r) if r == let_name)
+            || matches!(dst_idx_raw, Expr::Ref(r) if r == let_name);
+        if !used {
+            return None;
+        }
+    }
+
+    let src_idx = resolve_copy_idx(src_idx_raw, &idx_lets);
+    let dst_idx = resolve_copy_idx(dst_idx_raw, &idx_lets);
+    let src_base =
+        extract_base_plus_var(src_idx, var, ty, src_name, dst_name, &blocked_names, env)?;
+    let dst_base =
+        extract_base_plus_var(dst_idx, var, ty, src_name, dst_name, &blocked_names, env)?;
+
+    Some(ByteCopyLoop {
+        src_name,
+        dst_name,
+        src_base,
+        dst_base,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_byte_copy_loop(
+    ctx: &mut RsCtx<'_>,
+    out: &mut String,
+    fn_id: &str,
+    tier: CodegenTier,
+    ty: &Type,
+    start: &Expr,
+    end: &Expr,
+    matched: &ByteCopyLoop<'_>,
+    indent: usize,
+    env: &[(String, Type)],
+) -> Result<(), AionDiagnostic> {
+    let pad = "    ".repeat(indent);
+    let inner_pad = "    ".repeat(indent + 1);
+    let body_pad = "    ".repeat(indent + 2);
+    let ty_rs = rs_type(ty, None);
+    let src_rs = mangle_var(matched.src_name);
+    let dst_rs = mangle_var(matched.dst_name);
+    let start_rs = emit_expr(ctx, fn_id, tier, start, env)?;
+    let end_rs = emit_expr(ctx, fn_id, tier, end, env)?;
+
+    let cid = ctx.tmp_counter;
+    ctx.tmp_counter += 1;
+    let st_v = format!("__aion_cp_st_{cid}");
+    let en_v = format!("__aion_cp_en_{cid}");
+    let s_v = format!("__aion_cp_s_{cid}");
+    let e_v = format!("__aion_cp_e_{cid}");
+    let n_v = format!("__aion_cp_n_{cid}");
+    let sb_v = format!("__aion_cp_sb_{cid}");
+    let db_v = format!("__aion_cp_db_{cid}");
+    let sb_end_v = format!("__aion_cp_sb_end_{cid}");
+    let db_end_v = format!("__aion_cp_db_end_{cid}");
+
+    let _ = writeln!(out, "{pad}{{");
+    let _ = writeln!(
+        out,
+        "{inner_pad}let {st_v}: {ty_rs} = ({start_rs}) as {ty_rs};"
+    );
+    let _ = writeln!(
+        out,
+        "{inner_pad}let {en_v}: {ty_rs} = ({end_rs}) as {ty_rs};"
+    );
+    let _ = writeln!(out, "{inner_pad}if {st_v} < {en_v} {{");
+    let _ = writeln!(
+        out,
+        "{body_pad}let {s_v}: usize = usize::try_from({st_v}).expect(\"copy start overflow\");"
+    );
+    let _ = writeln!(
+        out,
+        "{body_pad}let {e_v}: usize = usize::try_from({en_v}).expect(\"copy end overflow\");"
+    );
+    let _ = writeln!(out, "{body_pad}let {n_v}: usize = {e_v} - {s_v};");
+
+    if let Some(base) = &matched.src_base {
+        let base_rs = emit_expr(ctx, fn_id, tier, base.expr, env)?;
+        let add_ty_rs = rs_type(base.add_ty, None);
+        let raw_v = format!("__aion_cp_bs_raw_{cid}");
+        let last_v = format!("__aion_cp_last_s_{cid}");
+        let bs_v = format!("__aion_cp_bs_{cid}");
+        let _ = writeln!(
+            out,
+            "{body_pad}let {raw_v}: {add_ty_rs} = ({base_rs}) as {add_ty_rs};"
+        );
+        let _ = writeln!(
+            out,
+            "{body_pad}let {last_v}: {add_ty_rs} = ({en_v} - (1 as {ty_rs})) as {add_ty_rs};"
+        );
+        let _ = writeln!(
+            out,
+            "{body_pad}let _ = {raw_v}.checked_add({last_v}).expect(\"copy src index overflow\");"
+        );
+        let _ = writeln!(
+            out,
+            "{body_pad}let {bs_v}: usize = usize::try_from({raw_v}).expect(\"copy src base overflow\");"
+        );
+        let _ = writeln!(
+            out,
+            "{body_pad}let {sb_v}: usize = {bs_v}.checked_add({s_v}).expect(\"copy src start overflow\");"
+        );
+    } else {
+        let _ = writeln!(out, "{body_pad}let {sb_v}: usize = {s_v};");
+    }
+
+    if let Some(base) = &matched.dst_base {
+        let base_rs = emit_expr(ctx, fn_id, tier, base.expr, env)?;
+        let add_ty_rs = rs_type(base.add_ty, None);
+        let raw_v = format!("__aion_cp_bd_raw_{cid}");
+        let last_v = format!("__aion_cp_last_d_{cid}");
+        let bd_v = format!("__aion_cp_bd_{cid}");
+        let _ = writeln!(
+            out,
+            "{body_pad}let {raw_v}: {add_ty_rs} = ({base_rs}) as {add_ty_rs};"
+        );
+        let _ = writeln!(
+            out,
+            "{body_pad}let {last_v}: {add_ty_rs} = ({en_v} - (1 as {ty_rs})) as {add_ty_rs};"
+        );
+        let _ = writeln!(
+            out,
+            "{body_pad}let _ = {raw_v}.checked_add({last_v}).expect(\"copy dst index overflow\");"
+        );
+        let _ = writeln!(
+            out,
+            "{body_pad}let {bd_v}: usize = usize::try_from({raw_v}).expect(\"copy dst base overflow\");"
+        );
+        let _ = writeln!(
+            out,
+            "{body_pad}let {db_v}: usize = {bd_v}.checked_add({s_v}).expect(\"copy dst start overflow\");"
+        );
+    } else {
+        let _ = writeln!(out, "{body_pad}let {db_v}: usize = {s_v};");
+    }
+
+    let _ = writeln!(
+        out,
+        "{body_pad}let {sb_end_v}: usize = {sb_v}.checked_add({n_v}).expect(\"copy src end overflow\");"
+    );
+    let _ = writeln!(
+        out,
+        "{body_pad}let {db_end_v}: usize = {db_v}.checked_add({n_v}).expect(\"copy dst end overflow\");"
+    );
+
+    if matched.src_name == matched.dst_name {
+        let fill_v = format!("__aion_cp_fill_{cid}");
+        let i_v = format!("__aion_cp_i_{cid}");
+        let _ = writeln!(
+            out,
+            "{body_pad}if {db_v} <= {sb_v} || ({db_v} - {sb_v}) >= {n_v} {{"
+        );
+        let _ = writeln!(
+            out,
+            "{body_pad}    {dst_rs}.copy_within({sb_v}..{sb_end_v}, {db_v});"
+        );
+        let _ = writeln!(out, "{body_pad}}} else if ({db_v} - {sb_v}) == 1 {{");
+        let _ = writeln!(
+            out,
+            "{body_pad}    let {fill_v}: u8 = {dst_rs}[{sb_v}];"
+        );
+        let _ = writeln!(
+            out,
+            "{body_pad}    {dst_rs}[{db_v}..{db_end_v}].fill({fill_v});"
+        );
+        let _ = writeln!(out, "{body_pad}}} else {{");
+        let _ = writeln!(out, "{body_pad}    for {i_v} in 0..{n_v} {{");
+        let _ = writeln!(
+            out,
+            "{body_pad}        {dst_rs}[{db_v} + {i_v}] = {dst_rs}[{sb_v} + {i_v}];"
+        );
+        let _ = writeln!(out, "{body_pad}    }}");
+        let _ = writeln!(out, "{body_pad}}}");
+    } else {
+        let _ = writeln!(
+            out,
+            "{body_pad}{dst_rs}[{db_v}..{db_end_v}].copy_from_slice(&{src_rs}[{sb_v}..{sb_end_v}]);"
+        );
+    }
+
+    let _ = writeln!(out, "{inner_pad}}}");
+    let _ = writeln!(out, "{pad}}}");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aion_ir::{LANG_EPOCH, Param, Provenance};
+
+    fn test_fn(id: &str, inputs: Vec<Param>, out_ty: Type, body: Expr) -> TopNode {
+        TopNode::Fn(FnNode {
+            lang_epoch: LANG_EPOCH,
+            id: id.to_owned(),
+            intent: format!("test {id}"),
+            provenance: Provenance {
+                author: "human".to_owned(),
+                epoch: LANG_EPOCH,
+                tool: "test".to_owned(),
+            },
+            effects: vec!["pure".to_owned()],
+            fp: "strict".to_owned(),
+            max_depth: None,
+            inputs,
+            output: Param {
+                name: "out".to_owned(),
+                ty: out_ty,
+            },
+            requires: vec![],
+            ensures: vec![],
+            scalar_oracle: None,
+            body,
+        })
+    }
+
+    #[test]
+    fn rust_auto_vectorizes_scalar_byte_copy_and_rle_loops() {
+        let u8_slice = Type::Slice {
+            elem: Box::new(Type::U8),
+        };
+        let u8_slice_mut = Type::SliceMut {
+            elem: Box::new(Type::U8),
+        };
+        let add_u32 = |a: Expr, b: Expr, overflow: Option<&str>| Expr::ScalarAlu {
+            op: "add".to_owned(),
+            ty: Type::U32,
+            args: vec![a, b],
+            overflow: overflow.map(str::to_owned),
+            rounding: None,
+        };
+
+        // 1. Cross-slice Form 1 copy: let tmp: u8 = src[src_off + i]; set dst[i + dst_off] = tmp;
+        let cross_form1 = test_fn(
+            "copy.cross_form1",
+            vec![
+                Param {
+                    name: "src".to_owned(),
+                    ty: u8_slice.clone(),
+                },
+                Param {
+                    name: "dst".to_owned(),
+                    ty: u8_slice_mut.clone(),
+                },
+                Param {
+                    name: "src_off".to_owned(),
+                    ty: Type::U32,
+                },
+                Param {
+                    name: "dst_off".to_owned(),
+                    ty: Type::U32,
+                },
+                Param {
+                    name: "n".to_owned(),
+                    ty: Type::U32,
+                },
+            ],
+            Type::Unit,
+            Expr::ForRange {
+                var: "i".to_owned(),
+                ty: Type::U32,
+                start: Box::new(Expr::Lit(ScalarLit::U32(0))),
+                end: Box::new(Expr::Ref("n".to_owned())),
+                step: None,
+                unroll: None,
+                invariant: None,
+                decreases: None,
+                body: Box::new(Expr::Let {
+                    name: "tmp".to_owned(),
+                    is_mut: false,
+                    ty: Type::U8,
+                    val: Box::new(Expr::IndexGet {
+                        base: Box::new(Expr::Ref("src".to_owned())),
+                        index: Box::new(add_u32(
+                            Expr::Ref("src_off".to_owned()),
+                            Expr::Ref("i".to_owned()),
+                            Some("trap"),
+                        )),
+                        elem_type: Type::U8,
+                    }),
+                    body: Box::new(Expr::SetMut {
+                        target: "dst".to_owned(),
+                        field: None,
+                        index: Some(Box::new(add_u32(
+                            Expr::Ref("i".to_owned()),
+                            Expr::Ref("dst_off".to_owned()),
+                            None,
+                        ))),
+                        val: Box::new(Expr::Ref("tmp".to_owned())),
+                        body: Box::new(Expr::Unit),
+                    }),
+                }),
+            },
+        );
+
+        // 2. Cross-slice Form 2 copy with step = 1: set dst[i] = src[i]: u8;
+        let cross_form2 = test_fn(
+            "copy.cross_form2",
+            vec![
+                Param {
+                    name: "src".to_owned(),
+                    ty: u8_slice.clone(),
+                },
+                Param {
+                    name: "dst".to_owned(),
+                    ty: u8_slice_mut.clone(),
+                },
+                Param {
+                    name: "n".to_owned(),
+                    ty: Type::U32,
+                },
+            ],
+            Type::Unit,
+            Expr::ForRange {
+                var: "i".to_owned(),
+                ty: Type::U32,
+                start: Box::new(Expr::Lit(ScalarLit::U32(0))),
+                end: Box::new(Expr::Ref("n".to_owned())),
+                step: Some(Box::new(Expr::Lit(ScalarLit::U32(1)))),
+                unroll: None,
+                invariant: None,
+                decreases: None,
+                body: Box::new(Expr::SetMut {
+                    target: "dst".to_owned(),
+                    field: None,
+                    index: Some(Box::new(Expr::Ref("i".to_owned()))),
+                    val: Box::new(Expr::IndexGet {
+                        base: Box::new(Expr::Ref("src".to_owned())),
+                        index: Box::new(Expr::Ref("i".to_owned())),
+                        elem_type: Type::U8,
+                    }),
+                    body: Box::new(Expr::Unit),
+                }),
+            },
+        );
+
+        // 3. Self-slice RLE copy with 2 peeled index lets.
+        let self_rle = test_fn(
+            "copy.self_rle",
+            vec![
+                Param {
+                    name: "dst".to_owned(),
+                    ty: u8_slice_mut.clone(),
+                },
+                Param {
+                    name: "match_pos".to_owned(),
+                    ty: Type::U32,
+                },
+                Param {
+                    name: "op".to_owned(),
+                    ty: Type::U32,
+                },
+                Param {
+                    name: "n".to_owned(),
+                    ty: Type::U32,
+                },
+            ],
+            Type::Unit,
+            Expr::ForRange {
+                var: "i".to_owned(),
+                ty: Type::U32,
+                start: Box::new(Expr::Lit(ScalarLit::U32(0))),
+                end: Box::new(Expr::Ref("n".to_owned())),
+                step: None,
+                unroll: None,
+                invariant: None,
+                decreases: None,
+                body: Box::new(Expr::Let {
+                    name: "si".to_owned(),
+                    is_mut: false,
+                    ty: Type::U32,
+                    val: Box::new(add_u32(
+                        Expr::Ref("match_pos".to_owned()),
+                        Expr::Ref("i".to_owned()),
+                        Some("trap"),
+                    )),
+                    body: Box::new(Expr::Let {
+                        name: "di".to_owned(),
+                        is_mut: false,
+                        ty: Type::U32,
+                        val: Box::new(add_u32(
+                            Expr::Ref("op".to_owned()),
+                            Expr::Ref("i".to_owned()),
+                            Some("trap"),
+                        )),
+                        body: Box::new(Expr::Let {
+                            name: "b".to_owned(),
+                            is_mut: false,
+                            ty: Type::U8,
+                            val: Box::new(Expr::IndexGet {
+                                base: Box::new(Expr::Ref("dst".to_owned())),
+                                index: Box::new(Expr::Ref("si".to_owned())),
+                                elem_type: Type::U8,
+                            }),
+                            body: Box::new(Expr::SetMut {
+                                target: "dst".to_owned(),
+                                field: None,
+                                index: Some(Box::new(Expr::Ref("di".to_owned()))),
+                                val: Box::new(Expr::Ref("b".to_owned())),
+                                body: Box::new(Expr::Unit),
+                            }),
+                        }),
+                    }),
+                }),
+            },
+        );
+
+        // 4. Saturating index add must NOT be vectorized.
+        let sat_copy = test_fn(
+            "copy.sat_skip",
+            vec![
+                Param {
+                    name: "dst".to_owned(),
+                    ty: u8_slice_mut.clone(),
+                },
+                Param {
+                    name: "base".to_owned(),
+                    ty: Type::U32,
+                },
+                Param {
+                    name: "n".to_owned(),
+                    ty: Type::U32,
+                },
+            ],
+            Type::Unit,
+            Expr::ForRange {
+                var: "i".to_owned(),
+                ty: Type::U32,
+                start: Box::new(Expr::Lit(ScalarLit::U32(0))),
+                end: Box::new(Expr::Ref("n".to_owned())),
+                step: None,
+                unroll: None,
+                invariant: None,
+                decreases: None,
+                body: Box::new(Expr::SetMut {
+                    target: "dst".to_owned(),
+                    field: None,
+                    index: Some(Box::new(add_u32(
+                        Expr::Ref("base".to_owned()),
+                        Expr::Ref("i".to_owned()),
+                        Some("sat"),
+                    ))),
+                    val: Box::new(Expr::IndexGet {
+                        base: Box::new(Expr::Ref("dst".to_owned())),
+                        index: Box::new(Expr::Ref("i".to_owned())),
+                        elem_type: Type::U8,
+                    }),
+                    body: Box::new(Expr::Unit),
+                }),
+            },
+        );
+
+        // 5. Wrapping index add must NOT be vectorized.
+        let wrap_copy = test_fn(
+            "copy.wrap_skip",
+            vec![
+                Param {
+                    name: "dst".to_owned(),
+                    ty: u8_slice_mut.clone(),
+                },
+                Param {
+                    name: "base".to_owned(),
+                    ty: Type::U32,
+                },
+                Param {
+                    name: "n".to_owned(),
+                    ty: Type::U32,
+                },
+            ],
+            Type::Unit,
+            Expr::ForRange {
+                var: "i".to_owned(),
+                ty: Type::U32,
+                start: Box::new(Expr::Lit(ScalarLit::U32(0))),
+                end: Box::new(Expr::Ref("n".to_owned())),
+                step: None,
+                unroll: None,
+                invariant: None,
+                decreases: None,
+                body: Box::new(Expr::SetMut {
+                    target: "dst".to_owned(),
+                    field: None,
+                    index: Some(Box::new(add_u32(
+                        Expr::Ref("base".to_owned()),
+                        Expr::Ref("i".to_owned()),
+                        Some("wrap"),
+                    ))),
+                    val: Box::new(Expr::IndexGet {
+                        base: Box::new(Expr::Ref("dst".to_owned())),
+                        index: Box::new(Expr::Ref("i".to_owned())),
+                        elem_type: Type::U8,
+                    }),
+                    body: Box::new(Expr::Unit),
+                }),
+            },
+        );
+
+        // 6. Unused peeled index let (potential trap) must NOT be vectorized.
+        let unused_let_copy = test_fn(
+            "copy.unused_let_skip",
+            vec![
+                Param {
+                    name: "src".to_owned(),
+                    ty: u8_slice,
+                },
+                Param {
+                    name: "dst".to_owned(),
+                    ty: u8_slice_mut,
+                },
+                Param {
+                    name: "base".to_owned(),
+                    ty: Type::U32,
+                },
+                Param {
+                    name: "n".to_owned(),
+                    ty: Type::U32,
+                },
+            ],
+            Type::Unit,
+            Expr::ForRange {
+                var: "i".to_owned(),
+                ty: Type::U32,
+                start: Box::new(Expr::Lit(ScalarLit::U32(0))),
+                end: Box::new(Expr::Ref("n".to_owned())),
+                step: None,
+                unroll: None,
+                invariant: None,
+                decreases: None,
+                body: Box::new(Expr::Let {
+                    name: "unused".to_owned(),
+                    is_mut: false,
+                    ty: Type::U32,
+                    val: Box::new(add_u32(
+                        Expr::Ref("base".to_owned()),
+                        Expr::Ref("i".to_owned()),
+                        Some("trap"),
+                    )),
+                    body: Box::new(Expr::SetMut {
+                        target: "dst".to_owned(),
+                        field: None,
+                        index: Some(Box::new(Expr::Ref("i".to_owned()))),
+                        val: Box::new(Expr::IndexGet {
+                            base: Box::new(Expr::Ref("src".to_owned())),
+                            index: Box::new(Expr::Ref("i".to_owned())),
+                            elem_type: Type::U8,
+                        }),
+                        body: Box::new(Expr::Unit),
+                    }),
+                }),
+            },
+        );
+
+        let rs = emit_rust(
+            &[
+                cross_form1,
+                cross_form2,
+                self_rle,
+                sat_copy,
+                wrap_copy,
+                unused_let_copy,
+            ],
+            "copy.aion",
+            &CodegenOptions::default(),
+        )
+        .expect("emit succeeds");
+
+        assert!(!rs.contains("unsafe"));
+        // Cross-slice Form 1 + Form 2 emit copy_from_slice; unused_let_skip must not.
+        assert_eq!(rs.matches(".copy_from_slice(").count(), 2);
+        // Self-slice RLE emits copy_within, RLE fill fast path, and forward fallback loop.
+        assert_eq!(rs.matches(".copy_within(").count(), 1);
+        assert_eq!(rs.matches(".fill(").count(), 1);
+        assert!(rs.contains(
+            "dst[__aion_cp_db_0..__aion_cp_db_end_0].copy_from_slice(&src[__aion_cp_sb_0..__aion_cp_sb_end_0]);"
+        ));
+        assert!(rs.contains(
+            "dst[__aion_cp_db_1..__aion_cp_db_end_1].copy_from_slice(&src[__aion_cp_sb_1..__aion_cp_sb_end_1]);"
+        ));
+        assert!(rs.contains(
+            "if __aion_cp_db_2 <= __aion_cp_sb_2 || (__aion_cp_db_2 - __aion_cp_sb_2) >= __aion_cp_n_2 {"
+        ));
+        assert!(rs.contains("dst.copy_within(__aion_cp_sb_2..__aion_cp_sb_end_2, __aion_cp_db_2);"));
+        assert!(rs.contains("} else if (__aion_cp_db_2 - __aion_cp_sb_2) == 1 {"));
+        assert!(rs.contains("let __aion_cp_fill_2: u8 = dst[__aion_cp_sb_2];"));
+        assert!(rs.contains("dst[__aion_cp_db_2..__aion_cp_db_end_2].fill(__aion_cp_fill_2);"));
+        assert!(rs.contains(
+            "dst[__aion_cp_db_2 + __aion_cp_i_2] = dst[__aion_cp_sb_2 + __aion_cp_i_2];"
+        ));
+        // Checked base/start/end arithmetic guards present.
+        assert!(rs.contains("__aion_cp_bs_raw_0.checked_add(__aion_cp_last_s_0)"));
+        assert!(rs.contains("__aion_cp_bd_raw_0.checked_add(__aion_cp_last_d_0)"));
+        assert!(rs.contains("__aion_cp_sb_0.checked_add(__aion_cp_n_0)"));
+        assert!(rs.contains("__aion_cp_db_0.checked_add(__aion_cp_n_0)"));
+        // The 3 rejected functions fall back to scalar `for i in (0u32 as u32)..(n as u32)`.
+        assert_eq!(
+            rs.matches("for i in (0u32 as u32)..(n as u32) {").count(),
+            3
+        );
+    }
 }
