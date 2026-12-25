@@ -32,7 +32,7 @@
 | `T24` | 24 | `docs/rfcs/RFC-010_complete_language_syntax_and_grammar.md` | rfc | major | awaiting:/approve |
 | `T25` | 25 | `docs/specs/SPEC-001_complete_ast_nodes_and_op_catalog.md` | rfc | major | awaiting:/approve |
 | `T26` | 26 | `docs/specs/SPEC-002_syntax_extensibility_and_epoch_evolution.md` | rfc | major | awaiting:/approve |
-| `T27` | 27 | `docs/research/03_canonical_braced_and_tuple_codec.md` | research | minor | pending |
+| `T27` | 27 | `docs/research/03_canonical_braced_and_tuple_codec.md` | research | minor | spec:green |
 | `#28` | 28 | `docs/research/03_canonical_braced_and_tuple_codec.md` | spec | minor | pending |
 
 ## Milestone Epics
