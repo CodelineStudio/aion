@@ -4,6 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::{self, Read};
 use std::path::{Component, Path};
 
 use serde::{Deserialize, Serialize};
@@ -11,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::{AionDiagnostic, LANG_EPOCH, TopNode, parse_aion_module, verify_effect_lattice};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MixManifest {
     pub lang_epoch: u32,
     pub name: String,
@@ -108,9 +110,36 @@ fn validate_safe_rel_ain_path(rel: &str) -> Result<(), AionDiagnostic> {
     Ok(())
 }
 
+fn read_regular_file_no_follow(path: &Path) -> io::Result<String> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Linux `O_NOFOLLOW`:
+        // - aarch64: 0o100000 (`/usr/aarch64-linux-gnu/include/bits/fcntl.h`, `asm/fcntl.h`)
+        // - x86_64:  0o400000 (`/usr/include/x86_64-linux-gnu/bits/fcntl-linux.h`)
+        #[cfg(target_arch = "aarch64")]
+        const O_NOFOLLOW: i32 = 0o100000;
+        #[cfg(not(target_arch = "aarch64"))]
+        const O_NOFOLLOW: i32 = 0o400000;
+        opts.custom_flags(O_NOFOLLOW);
+    }
+    let mut file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path is not a regular file",
+        ));
+    }
+    let mut buf = String::new();
+    file.read_to_string(&mut buf)?;
+    Ok(buf)
+}
+
 /// Load a `.aim` Mix manifest and all referenced `.ain` node files from the manifest directory.
 ///
-/// Rejects `..` traversal segments, absolute paths, symlinks (`symlink_metadata`),
+/// Rejects `..` traversal segments, absolute paths, symlinks (`symlink_metadata` + `O_NOFOLLOW`),
 /// duplicate top-level node IDs, and effect-lattice violations.
 pub fn load_mix_manifest(path: &Path) -> Result<(MixManifest, Vec<TopNode>), AionDiagnostic> {
     let manifest_meta = fs::symlink_metadata(path).map_err(|e| {
@@ -138,7 +167,7 @@ pub fn load_mix_manifest(path: &Path) -> Result<(MixManifest, Vec<TopNode>), Aio
         ));
     }
 
-    let manifest_text = fs::read_to_string(path).map_err(|e| {
+    let manifest_text = read_regular_file_no_follow(path).map_err(|e| {
         mix_diag(
             "MIX_MANIFEST_IO_ERROR",
             "",
@@ -222,7 +251,7 @@ pub fn load_mix_manifest(path: &Path) -> Result<(MixManifest, Vec<TopNode>), Aio
             }
         }
 
-        let src = fs::read_to_string(&cur).map_err(|e| {
+        let src = read_regular_file_no_follow(&cur).map_err(|e| {
             mix_diag(
                 "MIX_NODE_IO_ERROR",
                 rel,
@@ -396,6 +425,25 @@ fn d.call()->rc:i32{
         assert_eq!(
             load_mix_manifest(&eff_aim).unwrap_err().error_code,
             "EFFECT_VIOLATION"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_unknown_fields_in_mix_manifest() {
+        let dir = make_temp_dir("unknown_fields");
+        let aim_path = dir.join("extra.aim");
+        let raw = r#"{"lang_epoch":1,"name":"extra","nodes":[],"tags":[],"unexpected":true}"#;
+        fs::write(&aim_path, raw).expect("write extra.aim");
+
+        let err = load_mix_manifest(&aim_path).unwrap_err();
+        assert_eq!(err.error_code, "MIX_MANIFEST_PARSE_ERROR");
+        assert!(
+            err.minimal_counterexample_inputs
+                .to_string()
+                .contains("unknown field"),
+            "expected unknown field error, got {err:?}"
         );
 
         let _ = fs::remove_dir_all(&dir);
