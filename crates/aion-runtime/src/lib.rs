@@ -2,6 +2,7 @@
 //! `aion-runtime`: Boot silicon/DLL gate, arenas, `AionAbiV1` shims & flight recorder.
 
 pub mod hotswap;
+pub mod transcode;
 
 use std::time::Instant;
 
@@ -344,6 +345,16 @@ pub fn stencil_baker_h_source() -> &'static str {
 /// Embedded C17 source for the copy-and-patch RW->RX stencil baker.
 pub fn stencil_baker_c_source() -> &'static str {
     include_str!("../c/aion_stencil_baker.c")
+}
+
+/// Embedded C17 header for the `PROT_READ` FFI dispatch table and guard-page canary buffers.
+pub fn ffi_guard_h_source() -> &'static str {
+    include_str!("../c/aion_ffi_guard.h")
+}
+
+/// Embedded C17 source for the `PROT_READ` FFI dispatch table and guard-page canary buffers.
+pub fn ffi_guard_c_source() -> &'static str {
+    include_str!("../c/aion_ffi_guard.c")
 }
 
 /// Fixed 8-byte execution telemetry record stored in the flight-recorder ring buffer.
@@ -768,5 +779,56 @@ mod tests {
         assert!(sc.contains("aion_stencil_bake_ge_threshold"));
         assert!(sc.contains("aion_stencil_exec"));
         assert!(sc.contains("aion_stencil_free"));
+    }
+
+    #[test]
+    fn ffi_guard_sources_are_spdx_wx_safe_and_complete() {
+        let gh = ffi_guard_h_source();
+        let gc = ffi_guard_c_source();
+        assert!(gh.starts_with("// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception"));
+        assert!(gc.starts_with("// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception"));
+
+        assert!(gh.contains("extern \"C\""));
+        assert!(gh.contains("AionFfiDispatchEntry"));
+        assert!(gh.contains("AionFfiDispatchTable"));
+        assert!(gh.contains("AionGuardBuffer"));
+        assert!(gh.contains("aion_ffi_table_create_locked"));
+        assert!(gh.contains("aion_ffi_table_lookup"));
+        assert!(gh.contains("aion_ffi_table_free"));
+        assert!(gh.contains("aion_guard_buffer_alloc"));
+        assert!(gh.contains("aion_guard_buffer_free"));
+
+        // Strictly forbid RWX or executable mappings anywhere in the header or source.
+        let forbidden = [
+            "PROT_WRITE | PROT_EXEC",
+            "PROT_EXEC | PROT_WRITE",
+            "PROT_WRITE|PROT_EXEC",
+            "PROT_EXEC|PROT_WRITE",
+            "PROT_EXEC",
+        ];
+        for pat in &forbidden {
+            assert!(
+                !gh.contains(pat),
+                "ffi guard header contains forbidden mapping literal: {pat}"
+            );
+            assert!(
+                !gc.contains(pat),
+                "ffi guard source contains forbidden mapping literal: {pat}"
+            );
+        }
+
+        assert!(gc.contains("_DEFAULT_SOURCE"));
+        assert!(gc.contains("mmap"));
+        assert!(gc.contains("mprotect"));
+        assert!(gc.contains("munmap"));
+        assert!(gc.contains("PROT_NONE"));
+        assert!(gc.contains("PROT_READ"));
+        assert!(gc.contains("PROT_READ | PROT_WRITE"));
+        assert!(gc.contains("MAP_PRIVATE | MAP_ANONYMOUS"));
+        assert!(gc.contains("aion_ffi_table_create_locked"));
+        assert!(gc.contains("aion_ffi_table_lookup"));
+        assert!(gc.contains("aion_ffi_table_free"));
+        assert!(gc.contains("aion_guard_buffer_alloc"));
+        assert!(gc.contains("aion_guard_buffer_free"));
     }
 }
