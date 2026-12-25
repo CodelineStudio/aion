@@ -1,0 +1,67 @@
+@epoch(1)
+@intent("Increment bounded signed i32 with overflow-free proof")
+@provenance(human,1,aion.init)
+@effects(pure)
+@requires(alu::and<bool>(alu::ge_s<bool>(x,i32(0)),alu::lt_s<bool>(x,i32(1000))))
+@ensures(alu::eq<bool>(out,alu::add<i32>(x,i32(1))[overflow=trap]))
+@fp(strict)
+fn math.safe_inc(x:i32)->out:i32{
+  alu::add<i32>(x,i32(1))[overflow=trap]
+}
+
+@epoch(1)
+@intent("Compute f32 dot product over two input slices")
+@provenance(human,1,aion.init)
+@effects(pure)
+@fp(strict)
+fn vec.dot_f32(a:Slice<f32>,b:Slice<f32>,n:u32)->out:f32{
+  let mut acc:f32=f32(0.0);
+  for i:u32 in u32(0)..n{
+    let ai:f32=a[i]:f32;
+    let bi:f32=b[i]:f32;
+    set acc=alu::fma<f32>(ai,bi,acc)[rounding=rn];
+  }
+  return acc;
+}
+
+@epoch(1)
+@intent("Compute f32 dot product using explicit 16-lane SIMD with scalar tail")
+@provenance(human,1,aion.init)
+@effects(pure)
+@fp(strict)
+fn vec.dot_f32_avx512(a:Slice<f32>,b:Slice<f32>,n:u32)->out:f32{
+  let n_vec:u32=alu::div_u<u32>(n,u32(16));
+  let tail_start:u32=alu::mul<u32>(n_vec,u32(16))[overflow=trap];
+  let mut vacc:Vec<f32,16>=simd::vsplat<f32,16>(f32(0.0));
+  for i:u32 in u32(0)..n_vec{
+    let base:u32=alu::mul<u32>(i,u32(16))[overflow=trap];
+    let va:Vec<f32,16>=simd::vload<f32,16>(a,base);
+    let vb:Vec<f32,16>=simd::vload<f32,16>(b,base);
+    set vacc=simd::vfma<f32,16>(va,vb,vacc)[rounding=rn];
+  }
+  let mut acc:f32=simd::vreduce_add<f32,16>(vacc);
+  for j:u32 in tail_start..n{
+    let aj:f32=a[j]:f32;
+    let bj:f32=b[j]:f32;
+    set acc=alu::fma<f32>(aj,bj,acc)[rounding=rn];
+  }
+  return acc;
+}
+
+@epoch(1)
+@intent("Scale and upper-clamp f32 slice in place")
+@provenance(human,1,aion.init)
+@effects(mem.arg_mut)
+@fp(strict)
+fn array.clamp_scale(dst:SliceMut<f32>,n:u32,scale:f32,hi:f32)->out:u32{
+  for i:u32 in u32(0)..n{
+    let v:f32=alu::mul<f32>(dst[i]:f32,scale)[rounding=rn];
+    let c:f32=if(alu::fgt<bool>(v,hi)){
+      hi
+    }else{
+      v
+    };
+    set dst[i]=c;
+  }
+  return n;
+}
