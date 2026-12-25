@@ -856,6 +856,69 @@ template <typename T, std::size_t L>
     return acc;
 }
 
+// --- Fast inline byte copy (zero cross-object pointer UB, memmove for >64B or overlap) ---
+
+inline void fast_copy_bytes(
+    std::uint8_t* dst,
+    const std::uint8_t* src,
+    std::size_t n) noexcept {
+    if (n == 0u) {
+        return;
+    }
+    if (n > 64u) {
+        std::memmove(dst, src, n);
+        return;
+    }
+    const std::uintptr_t da = reinterpret_cast<std::uintptr_t>(dst);
+    const std::uintptr_t sa = reinterpret_cast<std::uintptr_t>(src);
+    const std::uintptr_t dist = (da >= sa) ? (da - sa) : (sa - da);
+    if (dist < n) {
+        std::memmove(dst, src, n);
+        return;
+    }
+    // Guaranteed non-overlapping and 1 <= n <= 64.
+    if (n >= 16u) {
+        const std::uint8_t* const src_tail = src + (n - 16u);
+        std::uint8_t* const dst_tail = dst + (n - 16u);
+        while (n > 16u) {
+            std::memcpy(dst, src, 16u);
+            dst += 16u;
+            src += 16u;
+            n -= 16u;
+        }
+        std::memcpy(dst_tail, src_tail, 16u);
+        return;
+    }
+    if (n >= 8u) {
+        std::uint64_t head{};
+        std::uint64_t tail{};
+        std::memcpy(&head, src, 8u);
+        std::memcpy(&tail, src + (n - 8u), 8u);
+        std::memcpy(dst, &head, 8u);
+        std::memcpy(dst + (n - 8u), &tail, 8u);
+        return;
+    }
+    if (n >= 4u) {
+        std::uint32_t head{};
+        std::uint32_t tail{};
+        std::memcpy(&head, src, 4u);
+        std::memcpy(&tail, src + (n - 4u), 4u);
+        std::memcpy(dst, &head, 4u);
+        std::memcpy(dst + (n - 4u), &tail, 4u);
+        return;
+    }
+    if (n >= 2u) {
+        std::uint16_t head{};
+        std::uint16_t tail{};
+        std::memcpy(&head, src, 2u);
+        std::memcpy(&tail, src + (n - 2u), 2u);
+        std::memcpy(dst, &head, 2u);
+        std::memcpy(dst + (n - 2u), &tail, 2u);
+        return;
+    }
+    *dst = *src;
+}
+
 // --- FFI boundary guards (MXCSR & AVX vzeroupper) ---
 
 struct mxcsr_guard {
