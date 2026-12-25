@@ -1,7 +1,7 @@
-# AION Benchmarks — v1.0 Preview (Waves 1–12)
+# AION Benchmarks — v1.0 Preview (Waves 1–14)
 
-**Scope:** Honest empirical snapshot through Wave 12 (`HEAD` `309ccaa`, **`83/83` tests PASS**, zero warnings).
-**Sources:** `docs/ROADMAP.md`, `CHANGELOG.md`, and `tools/benchmarks/*.py` (live Wave 4–12 runs; no extrapolated figures).
+**Scope:** Honest empirical snapshot through Wave 14 (`HEAD` `060adb9`, **`99/99` tests PASS**, zero warnings).
+**Sources:** `docs/ROADMAP.md`, `CHANGELOG.md`, and `tools/benchmarks/*.py` (live Wave 4–14 runs; no extrapolated figures).
 **License:** `Apache-2.0 WITH LLVM-exception` | **Status:** Pre-`v1.0.0` preview (`v0.1`, `v0.2`, and `v0.4` GPU/JIT/CPU gates green).
 
 ---
@@ -28,7 +28,11 @@
 | :--- | :--- | :--- | :--- |
 | `vec.dot_f32_avx512` (`AVX-512` dot) | 4 | **`180.0 ns`** vs C++23 **`194.4 ns`** | Proved loop-index `AVX-512` codegen |
 | `crc32c_codec.aion` (framed CRC32C) | 5 | **`1M`** diff fuzz runs, **`4/4`** receipts | `ASan`/`UBSan` slice harness |
-| `lz4_decode.aion` v2 — `repetitive_log` (`64 KiB`) | 9 | **`4,005.5 MB/s`** | `memcpy` `vload`/`vstore`, 8B/4B fast paths, `src_len==0` → `-1` |
+| `lz4_scalar_clean.aion` — `repetitive_log` (`64 KiB`) | 14 | **`4,927.6 MB/s`** | Pure zero-SIMD scalar; auto byte-copy `std::memmove` beats Wave 9 SIMD |
+| `lz4_scalar_clean.aion` — `json_text` (`64 KiB`) | 14 | **`2,709.5 MB/s`** | Pure zero-SIMD scalar; beats Wave 9 SIMD |
+| `lz4_scalar_clean.aion` — `mixed_telemetry` (`64 KiB`) | 14 | **`3,021.0 MB/s`** | Pure zero-SIMD scalar; beats Wave 9 SIMD |
+| `lz4_scalar_clean.aion` — `incompressible` (`64 KiB`) | 14 | **`48,217.1 MB/s`** (**`79.1%`** of `liblz4`) | Pure zero-SIMD scalar bulk copy passthrough (`060adb9`) |
+| `lz4_decode.aion` v2 — `repetitive_log` (`64 KiB`) | 9 | **`4,005.5 MB/s`** | Hand-written SIMD baseline (`memcpy` `vload`/`vstore`, 8B/4B) |
 | `lz4_decode.aion` v2 — `json_text` (`64 KiB`) | 9 | **`2,480.5 MB/s`** | Realistic JSON payload class |
 | `lz4_decode.aion` v2 — `mixed_telemetry` (`64 KiB`) | 9 | **`2,511.1 MB/s`** | Realistic mixed telemetry payload class |
 | `lz4_decode.aion` v2 — `incompressible` (`64 KiB`) | 9 | **`18,193.2 MB/s`** | Bulk copy passthrough (not general decompression) |
@@ -51,7 +55,7 @@
 | Cross-ISA ARM64 parity (`qemu-aarch64`) | `v0.4` (`T04`) | 9 | **`0-ULP`** bit-exact | Enforced `-ffp-contract=off` |
 | `mix.rs` loader hardening | `v0.1` (`T01`) | 5 / 8 | **PASS** | `O_NOFOLLOW`, `deny_unknown_fields`, traversal/symlink rejection |
 | `AoSoA8↔AoSoA16` live hot-swap | `v0.5` (`T05`) | 10 | **PASS** (zero-`unsafe` Rust) | `AoSoAState` migration + `EpochSwapController` |
-| Full workspace test suite | Waves 1–12 | 12 | **`83 / 83`** PASS | Zero compiler warnings |
+| Full workspace test suite | Waves 1–14 | 14 | **`99 / 99`** PASS | Zero compiler warnings (`060adb9`, incl. `aion run --trace`, `aion upgrade`, `--effect`, `aion_cpp_io.hpp`) |
 
 *Seeded bug categories (`seeded_bug_audit.py`):* `whitespace_bom_crlf`, `duplicate_and_naming`, `ast_depth_and_limits`, `effect_lattice_escapes`, `b2_schema_and_contract_tamper`, `mix_manifest_security`, `loop_safety_caps`, `live_esbmc_overflow`.
 
@@ -103,7 +107,7 @@ python3 tools/benchmarks/iree_minimodel_check.py --target-backend llvm-cpu --dri
 
 ## 4. Honest Gaps & Caveats
 
-- **Realistic LZ4 throughput is NOT `93%` of `liblz4`:** On realistic `64 KiB` JSON/log payloads, AION `lz4_decode.aion` v2 reaches **`27.5–29.1%`** of hand-tuned C `liblz4` (`2,480.5 MB/s` `json_text`, `4,005.5 MB/s` `repetitive_log`). The headline **`93.1%`** (`12,622.7 MB/s`) comes solely from the highly compressible synthetic `big_clen=338` block, and **`18,193.2 MB/s`** is incompressible copy passthrough.
+- **Realistic LZ4 throughput is NOT `93%` of `liblz4`:** In Wave 14 (`060adb9`), pure zero-SIMD `examples/lz4_scalar_clean.aion` beat hand-written SIMD on all 4 realistic `64 KiB` payloads (`repetitive_log` **`4,927.6 MB/s`**, `json_text` **`2,709.5 MB/s`**, `mixed_telemetry` **`3,021.0 MB/s`**, `incompressible` **`48,217.1 MB/s`** = **`79.1%`** of `liblz4`). However, `48,217.1 MB/s` is incompressible copy passthrough, and the earlier **`93.1%`** (`12,622.7 MB/s`) comes solely from the highly compressible synthetic `big_clen=338` block.
 - **`llguidance` benchmark used a byte-level vocab, not `128k` BPE:** `llguidance_b2_bench.py` measured **`2.442 µs/token`** (`p99 13.841 µs`) with a minimal `256+EOS` byte tokenizer (`_ByteLevelGTok`). Real `128k` BPE vocabularies incur larger bitmask/pre-tokenizer costs (see Phase-A `docs/research/01_token_density_and_llguidance.md`).
 - **`IREE 3.15.0` tested a tiny synthetic kernel:** `iree_minimodel_check.py` ran a 2-op `tensor<4xf32>` linear scale (`2*x + 1`) on `llvm-cpu`/`local-task` — **not** a production neural network, quantized model, or GPU/Vulkan HAL target.
 - **GPU checks are partial under WSL2:** `Slang`/`SPIR-V` (`1,568 B`) is validated statically via `spirv-val` (no native Vulkan hardware throughput claim). RTX 5090 `cuda-sm120` validates numerical equivalence under `AION_CUDA_TEST_MEM_CAP_MB=1536`, not peak multi-GB bandwidth.

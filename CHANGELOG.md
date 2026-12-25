@@ -5,6 +5,11 @@ This project adheres to [Semantic Versioning](https://semver.org/) under the AIO
 
 ## [Unreleased]
 
+### Wave 14 — Auto Byte-Copy, Zero-SIMD Scalar LZ4 Breakthrough, `aion run`/`upgrade` & `--effect` (`060adb9`)
+- **Pure Zero-SIMD Scalar LZ4 (`examples/lz4_scalar_clean.aion`, `#102`, `#103`, `#105`):** Auto byte-copy `std::memmove` lowering and guarded loop bounds enabled pure zero-SIMD scalar `lz4_scalar_clean.aion` to beat hand-written SIMD across all 4 realistic 64 KiB payloads: `repetitive_log` **`4,927.6 MB/s`**, `json_text` **`2,709.5 MB/s`**, `mixed_telemetry` **`3,021.0 MB/s`**, and `incompressible` **`48,217.1 MB/s`** (**`79.1%`** of `liblz4`).
+- **CLI, Effects & C++ IO Bridge (`#101`, `#104`):** Wired `aion run --trace`, `aion upgrade`, repeatable `--effect` flags on `import-header`, and `crates/aion-runtime/c/aion_cpp_io.hpp`.
+- **Verification & Pipeline (`#105`):** Added `--example` to `tools/benchmarks/lz4_corpus_bench.py` and committed `tools/pipeline/phase_b_wave14_workflow.py`; **`99/99` tests PASS**, zero warnings.
+
 ### Wave 11–12 — `v0.1` / `v0.2` / `v0.4` Exit Gates Verified (`f62fd79`..`HEAD`)
 - **`v0.1` Exit Gate (`dual_compiler_proptest.py`, `#86`, `#91`):** Wrapped `break '__exit ({ ... });` in `crates/aion-codegen-cpu/src/rust_emit.rs` to eliminate `-D break-with-label-and-loop` under strict `-D unsafe_code -D warnings`; verified **`10,000 / 10,000`** generated ASTs (`fmt` idempotence + `validate-b2` + `decode-b2` bijection) and **`7,680 / 7,680`** bit-exact C++23 vs Rust 2024 evaluations (`0` mismatches, `11.87 s`).
 - **`v0.2` Exit Gate (`seeded_bug_audit.py`, `#87`, `#92`):** Verified **`223 / 223` (`100.0%`)** seeded negative bug cases across 8 categories (incl. live `ESBMC 8.9.0` overflow catches). Trimmed `ESBMC_VERIFICATION_FAILED` repair op to keep `max_diag_bytes: 248 <= 250 B` and emitted structured capped JSON diagnostics from `aion validate-b2` / `decode-b2` (`json_diag_count: 223`, `text_diag_count: 0`).
