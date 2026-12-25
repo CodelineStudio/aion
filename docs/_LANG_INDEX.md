@@ -26,6 +26,9 @@
 | `T18` | 18 | `docs/specs/INFRA-001_wave_conformance_runner.md` | infra | minor | pending |
 | `T19` | 19 | `docs/rfcs/RFC-008_dynamic_lib_gate_and_cross_dll_abi.md` | rfc | major | pending |
 | `T20` | 20 | `docs/rfcs/RFC-009_structured_concurrency_and_ccd_fibers.md` | rfc | major | pending |
+| `#21` | 21 | `docs/specs/SPEC-STENCIL-FMT.md` | spec | minor | pending |
+| `#22` | 22 | `docs/brainstorms/03_arm64_sve2_backend.md` | spec | minor | pending |
+| `#23` | 23 | `docs/brainstorms/04_gpu_hybrid_work_split.md` | spec | minor | pending |
 
 ## Milestone Epics
 - `T01` (#1): [Epic] v0.1.0 — Canonical Graph Core, Dual C++23/Rust Emitter & Role-Isolated MCP
