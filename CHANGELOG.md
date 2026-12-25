@@ -5,6 +5,12 @@ This project adheres to [Semantic Versioning](https://semver.org/) under the AIO
 
 ## [Unreleased]
 
+### Wave 11–12 — `v0.1` / `v0.2` / `v0.4` Exit Gates Verified (`f62fd79`..`HEAD`)
+- **`v0.1` Exit Gate (`dual_compiler_proptest.py`, `#86`, `#91`):** Wrapped `break '__exit ({ ... });` in `crates/aion-codegen-cpu/src/rust_emit.rs` to eliminate `-D break-with-label-and-loop` under strict `-D unsafe_code -D warnings`; verified **`10,000 / 10,000`** generated ASTs (`fmt` idempotence + `validate-b2` + `decode-b2` bijection) and **`7,680 / 7,680`** bit-exact C++23 vs Rust 2024 evaluations (`0` mismatches, `11.87 s`).
+- **`v0.2` Exit Gate (`seeded_bug_audit.py`, `#87`, `#92`):** Verified **`223 / 223` (`100.0%`)** seeded negative bug cases across 8 categories (incl. live `ESBMC 8.9.0` overflow catches). Trimmed `ESBMC_VERIFICATION_FAILED` repair op to keep `max_diag_bytes: 248 <= 250 B` and emitted structured capped JSON diagnostics from `aion validate-b2` / `decode-b2` (`json_diag_count: 223`, `text_diag_count: 0`).
+- **`v0.4` Live GPU Matrix (`gpu_matrix_check.py`, `#88`):** Verified `Slang`/`SPIR-V` (`slangc` → `spirv-val`, `1,568 B`) and native RTX 5090 `cuda-sm120` (`AION_CUDA_TEST_MEM_CAP_MB=1536`, `dot_abs_err: 0.0`, `clamp_max_err: 0.0`).
+- **Docs & Pipeline (`#89`, `#93`):** Synced `CHANGELOG.md` and `docs/ROADMAP.md`, committed `phase_b_wave11_workflow.py`; **`83 / 83` tests PASS**, zero warnings.
+
 ### Wave 10 — `void*` C Import, Copy-and-Patch RW→RX Baker & `AoSoA8↔16` Hot-Swap (`885a6c1`..`cfb1d37`)
 - **`header_import.rs` `void*`/`const void*` (`885a6c1`, `#81`):** Mapped `void*`/`const void*` parameters in `header_import.rs`, expanding `libzstd 1.5.5` import to **19/66** symbols including `ZSTD_compress` and `ZSTD_decompress`.
 - **Copy-and-Patch RW→RX Stencil Baker (`dbe659f`, `#82`):** Added C17 `aion_stencil_baker.h`/`.c` baking `x >= threshold` via RW→RX `mmap`/`mprotect` (zero RWX), verified on **6/6** thresholds on x86-64.

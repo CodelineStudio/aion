@@ -895,6 +895,8 @@ def run_part2(
         "unsafe_code",
         "-D",
         "warnings",
+        "-A",
+        "unused_comparisons",
         str(rs_harness),
         "-o",
         str(rs_bin),

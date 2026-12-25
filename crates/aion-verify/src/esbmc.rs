@@ -72,7 +72,7 @@ pub fn verify_esbmc_node(
             &node.id,
             -1,
             cex,
-            "strengthen_requires_or_fix_body",
+            "fix_requires_or_body",
         )));
     }
 

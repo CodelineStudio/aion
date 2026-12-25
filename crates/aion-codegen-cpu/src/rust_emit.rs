@@ -542,7 +542,7 @@ fn emit_stmt(
         Expr::Return(inner) => {
             if has_ret {
                 let inner_rs = emit_expr(ctx, fn_id, tier, inner, env)?;
-                let _ = writeln!(out, "{pad}break '__exit {inner_rs};");
+                let _ = writeln!(out, "{pad}break '__exit ({inner_rs});");
             } else {
                 if !matches!(inner.as_ref(), Expr::Unit) {
                     let inner_rs = emit_expr(ctx, fn_id, tier, inner, env)?;
@@ -847,7 +847,7 @@ fn emit_stmt(
         other => {
             let val_rs = emit_expr(ctx, fn_id, tier, other, env)?;
             if is_tail && has_ret {
-                let _ = writeln!(out, "{pad}break '__exit {val_rs};");
+                let _ = writeln!(out, "{pad}break '__exit ({val_rs});");
             } else {
                 let _ = writeln!(out, "{pad}let _ = {val_rs};");
             }

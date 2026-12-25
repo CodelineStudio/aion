@@ -14,7 +14,7 @@ use std::process::ExitCode;
 
 use aion_codegen_cpu::{CodegenOptions, CodegenTier};
 use aion_ir::{
-    TopNode, compute_node_hashes, decode_b2_obj, encode_b2_obj, format_aion_module,
+    AionDiagnostic, TopNode, compute_node_hashes, decode_b2_obj, encode_b2_obj, format_aion_module,
     load_mix_manifest, parse_aion_module, verify_effect_lattice,
 };
 use aion_verify::{VerificationTier, VerifyConfig, verify_module};
@@ -108,10 +108,26 @@ fn run() -> Result<(), CliError> {
                 if line.trim().is_empty() {
                     continue;
                 }
-                let val: serde_json::Value = serde_json::from_str(line)
-                    .map_err(|e| format!("line {}: invalid JSON: {e}", idx + 1))?;
-                mcp::validate_b2_obj(&val)
-                    .map_err(|e| format!("line {}: invalid B2-obj: {e}", idx + 1))?;
+                let val: serde_json::Value = serde_json::from_str(line).map_err(|e| {
+                    AionDiagnostic {
+                        error_code: "B2_INVALID_JSON".to_string(),
+                        node_id: format!("line:{}", idx + 1),
+                        violated_clause_idx: -1,
+                        minimal_counterexample_inputs: serde_json::json!({ "line": idx + 1 }),
+                        suggested_ast_repair_op: e.to_string(),
+                    }
+                    .to_json_capped()
+                })?;
+                mcp::validate_b2_obj(&val).map_err(|e| {
+                    AionDiagnostic {
+                        error_code: "B2_SCHEMA_INVALID".to_string(),
+                        node_id: format!("line:{}", idx + 1),
+                        violated_clause_idx: -1,
+                        minimal_counterexample_inputs: serde_json::json!({ "line": idx + 1 }),
+                        suggested_ast_repair_op: e,
+                    }
+                    .to_json_capped()
+                })?;
                 count += 1;
             }
             println!("{{\"ok\":true,\"validated_nodes\":{count}}}");
@@ -126,10 +142,26 @@ fn run() -> Result<(), CliError> {
                 if line.trim().is_empty() {
                     continue;
                 }
-                let val: serde_json::Value = serde_json::from_str(line)
-                    .map_err(|e| format!("line {}: invalid JSON: {e}", idx + 1))?;
-                mcp::validate_b2_obj(&val)
-                    .map_err(|e| format!("line {}: invalid B2-obj: {e}", idx + 1))?;
+                let val: serde_json::Value = serde_json::from_str(line).map_err(|e| {
+                    AionDiagnostic {
+                        error_code: "B2_INVALID_JSON".to_string(),
+                        node_id: format!("line:{}", idx + 1),
+                        violated_clause_idx: -1,
+                        minimal_counterexample_inputs: serde_json::json!({ "line": idx + 1 }),
+                        suggested_ast_repair_op: e.to_string(),
+                    }
+                    .to_json_capped()
+                })?;
+                mcp::validate_b2_obj(&val).map_err(|e| {
+                    AionDiagnostic {
+                        error_code: "B2_SCHEMA_INVALID".to_string(),
+                        node_id: format!("line:{}", idx + 1),
+                        violated_clause_idx: -1,
+                        minimal_counterexample_inputs: serde_json::json!({ "line": idx + 1 }),
+                        suggested_ast_repair_op: e,
+                    }
+                    .to_json_capped()
+                })?;
                 let node = decode_b2_obj(&val)
                     .map_err(|diag| format!("line {}: {}", idx + 1, diag.to_json_capped()))?;
                 nodes.push(node);
