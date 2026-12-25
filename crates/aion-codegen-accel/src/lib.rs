@@ -2,12 +2,14 @@
 //! `aion-codegen-accel`: Slang SPIR-V/DXIL/Metal, CUDA `sm_120`, Roofline & IREE packager (v0.4/v0.5).
 
 mod cuda;
+pub mod roofline;
 mod slang;
 
 use aion_ir::AionDiagnostic;
 use serde::{Deserialize, Serialize};
 
 pub use cuda::{emit_cuda, run_cuda_sm120_check};
+pub use roofline::{Residency, RouteDecision, RouteTarget, route_module};
 pub use slang::{emit_slang, validate_slang_spirv};
 
 /// Hard upper bound (in MiB) enforced on every CUDA test/check allocation.
