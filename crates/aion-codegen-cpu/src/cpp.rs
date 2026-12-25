@@ -164,6 +164,19 @@ impl<'a> CppCtx<'a> {
                     Some(ty.clone())
                 }
             }
+            Expr::SimdLaneOp {
+                op,
+                elem_type,
+                lanes,
+                ..
+            } => match op.as_str() {
+                "vstore" => Some(Type::Unit),
+                "vreduce_add" | "vreduce_max" | "vreduce_min" => Some(elem_type.clone()),
+                _ => Some(Type::Vec {
+                    elem: Box::new(elem_type.clone()),
+                    lanes: *lanes,
+                }),
+            },
             Expr::If {
                 then_branch,
                 else_branch,
@@ -259,6 +272,24 @@ impl<'a> CppCtx<'a> {
             Type::U32 | Type::I32 | Type::F32 => 4,
             Type::U64 | Type::I64 | Type::F64 | Type::Slice { .. } | Type::SliceMut { .. } => 8,
             Type::Array { elem, .. } => self.natural_align(elem),
+            Type::Vec { elem, lanes } => {
+                let bytes = self.natural_align(elem).saturating_mul(*lanes);
+                if bytes >= 64 {
+                    64
+                } else if bytes >= 32 {
+                    32
+                } else if bytes >= 16 {
+                    16
+                } else if bytes >= 8 {
+                    8
+                } else if bytes >= 4 {
+                    4
+                } else if bytes >= 2 {
+                    2
+                } else {
+                    1
+                }
+            }
             Type::Named(id) => {
                 if let Some(s) = self.structs.get(id.as_str()) {
                     let fields_max = s
@@ -579,6 +610,9 @@ fn scan_type(ty: &Type, needs_helpers: &mut bool, needs_std_io: &mut bool) {
             }
         }
         Type::Array { elem, .. } => scan_type(elem, needs_helpers, needs_std_io),
+        Type::Vec { .. } => {
+            *needs_helpers = true;
+        }
         _ => {}
     }
 }
@@ -615,6 +649,12 @@ fn scan_expr(expr: &Expr, needs_helpers: &mut bool, needs_std_io: &mut bool) {
                     _ => {}
                 }
             }
+            for a in args {
+                scan_expr(a, needs_helpers, needs_std_io);
+            }
+        }
+        Expr::SimdLaneOp { args, .. } => {
+            *needs_helpers = true;
             for a in args {
                 scan_expr(a, needs_helpers, needs_std_io);
             }
@@ -1764,6 +1804,13 @@ fn emit_expr(
             overflow,
             ..
         } => emit_scalar_alu(ctx, fn_id, tier, op, ty, args, overflow.as_deref(), env),
+        Expr::SimdLaneOp {
+            op,
+            elem_type,
+            lanes,
+            args,
+            ..
+        } => emit_simd_lane_op(ctx, fn_id, tier, op, elem_type, *lanes, args, env),
         Expr::If {
             cond,
             then_branch,
@@ -2231,6 +2278,98 @@ fn emit_scalar_alu(
     }
 }
 
+fn is_valid_simd_lanes(lanes: u32) -> bool {
+    matches!(lanes, 1 | 2 | 4 | 8 | 16 | 32 | 64)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_simd_lane_op(
+    ctx: &mut CppCtx<'_>,
+    fn_id: &str,
+    tier: CodegenTier,
+    op: &str,
+    elem_type: &Type,
+    lanes: u32,
+    args: &[Expr],
+    env: &[(String, Type)],
+) -> Result<String, AionDiagnostic> {
+    if !is_valid_simd_lanes(lanes) {
+        return Err(codegen_diag(
+            "E_CODEGEN_INVALID_SIMD_LANES",
+            fn_id,
+            "use lanes in {1,2,4,8,16,32,64}",
+        ));
+    }
+
+    let mut rendered = Vec::with_capacity(args.len());
+    let mut arg_tys = Vec::with_capacity(args.len());
+    for a in args {
+        arg_tys.push(ctx.infer_type(a, env));
+        rendered.push(emit_expr(ctx, fn_id, tier, a, env)?);
+    }
+
+    let check_arity = |n: usize| -> Result<(), AionDiagnostic> {
+        if args.len() != n {
+            Err(codegen_diag(
+                "E_CODEGEN_SIMD_ARITY",
+                fn_id,
+                &format!("supply {n} arguments to simd::{op}"),
+            ))
+        } else {
+            Ok(())
+        }
+    };
+
+    let elem_cpp = cpp_type(elem_type);
+    let check_bounds = matches!(tier, CodegenTier::Tier2FuzzSanitized);
+
+    match op {
+        "vsplat" => {
+            check_arity(1)?;
+            let a0 = cast_if_needed(
+                &rendered[0],
+                arg_tys[0].as_ref().map(cpp_type).as_deref(),
+                &elem_cpp,
+            );
+            Ok(format!("aion_rt::vsplat<{elem_cpp}, {lanes}>({a0})"))
+        }
+        "vload" => {
+            check_arity(2)?;
+            Ok(format!(
+                "aion_rt::vload<{check_bounds}, {lanes}>({}, static_cast<std::size_t>({}))",
+                rendered[0], rendered[1]
+            ))
+        }
+        "vstore" => {
+            check_arity(3)?;
+            Ok(format!(
+                "aion_rt::vstore<{check_bounds}>({}, static_cast<std::size_t>({}), {})",
+                rendered[0], rendered[1], rendered[2]
+            ))
+        }
+        "vadd" | "vsub" | "vmul" | "vmin" | "vmax" => {
+            check_arity(2)?;
+            Ok(format!("aion_rt::{op}({}, {})", rendered[0], rendered[1]))
+        }
+        "vfma" => {
+            check_arity(3)?;
+            Ok(format!(
+                "aion_rt::vfma({}, {}, {})",
+                rendered[0], rendered[1], rendered[2]
+            ))
+        }
+        "vabs" | "vsqrt" | "vreduce_add" | "vreduce_max" | "vreduce_min" => {
+            check_arity(1)?;
+            Ok(format!("aion_rt::{op}({})", rendered[0]))
+        }
+        _ => Err(codegen_diag(
+            "E_CODEGEN_UNSUPPORTED_SIMD_OP",
+            fn_id,
+            &format!("replace unsupported simd op '{op}'"),
+        )),
+    }
+}
+
 fn is_cmp_op(op: &str) -> bool {
     matches!(
         op,
@@ -2380,6 +2519,7 @@ fn cpp_type(ty: &Type) -> String {
         Type::Unit => "void".to_owned(),
         Type::Named(name) => mangle_type_name(name),
         Type::Array { elem, len } => format!("std::array<{}, {len}>", cpp_type(elem)),
+        Type::Vec { elem, lanes } => format!("aion_rt::AionVec<{}, {lanes}>", cpp_type(elem)),
         Type::Slice { elem } => {
             if elem.as_ref() == &Type::U8 {
                 "AionSliceU8".to_owned()
