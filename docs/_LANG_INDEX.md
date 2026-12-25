@@ -31,8 +31,10 @@
 | `T12` | `docs/rfcs/RFC-003_verification_calculus_and_effects.md` | Tiered `ESBMC` (300ms) + Tier-2 fuzz fallback, `:effects` & proof-gated `[[assume]]` | major | `T15`, `T16` | Pending |
 | `T13` | `docs/rfcs/RFC-004_projections_and_advisory_diffs.md` | Dual C++23/Rust `#line` views (`--simd=*`/`--gpu=*`) & advisory diff re-ingestion | major | `T14`, `T15` | Pending |
 | `T14` | `docs/rfcs/RFC-005_mcp_roles_and_diagnostics.md` | Role-separated MCP (`Architect`/`Specialist`/`Breaker`), Idiom DB & `<=250`t JSON errors | minor | `T01` | Pending |
-| `T15` | `docs/rfcs/RFC-006_cpp_bridge_and_assimilation.md` | Zero-tax C/C++ bridge, gate-level DLL discovery, Windows multi-version/CRT ABI & assimilation | major | `T03` | Pending |
+| `T15` | `docs/rfcs/RFC-006_cpp_bridge_and_assimilation.md` | Zero-tax C/C++ bridge, lookahead arena layouts, FFI quarantine & assimilation | major | `T03` | Pending |
 | `T16` | `docs/rfcs/RFC-007_silicon_capsules_and_heterogeneous_routing.md` | Boot silicon gate, Copy-and-Patch, `:storage-layout` SIMD transcoders & Slang/CUDA `sm_120` | major | `T04`, `T17` | Pending |
+| `T19` | `docs/rfcs/RFC-008_dynamic_lib_gate_and_cross_dll_abi.md` | Gate-level DLL discovery, `AionAbiV1` cross-DLL wire contract & Windows/POSIX multi-version/CRT isolation | major | `T15`, `T16` | Pending |
+| `T20` | `docs/rfcs/RFC-009_structured_concurrency_and_ccd_fibers.md` | Static Task DAG, `hwloc` CCD work-stealing fibers & `Send`/`Sync` shadow verification | major | `T16`, `T02` | Pending |
 
 ## Phase-A Infrastructure Specs
 | Card | Doc | Scope | SemVer | Blocks | Status |
