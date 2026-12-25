@@ -44,7 +44,7 @@
 | `#37` | 37 | `docs/specs/SPEC-DIFF-LIFT.md` | spec | minor | spec:green |
 | `#38` | 38 | `docs/specs/SPEC-PROJECTION-DIAG-MAP.md` | spec | minor | spec:green |
 | `#39` | 39 | `docs/specs/SPEC-AIB-LARGE-LUT.md` | spec | minor | spec:green |
-| `#40` | 40 | `docs/specs/SPEC-IDIOM-DB-SCHEMA.md` | spec | minor | pending |
+| `#40` | 40 | `docs/specs/SPEC-IDIOM-DB-SCHEMA.md` | spec | minor | spec:green |
 | `#41` | 41 | `docs/specs/SPEC-EFFECT-CAP-TAPE.md` | spec | minor | pending |
 | `#42` | 42 | `docs/specs/INFRA-002_windows_macos_cross_dll_ci.md` | spec | minor | pending |
 | `#43` | 43 | `docs/specs/SPEC-ABI-SIGN-TRUST.md` | spec | minor | pending |
