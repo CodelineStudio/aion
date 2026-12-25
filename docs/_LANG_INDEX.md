@@ -40,7 +40,7 @@
 | `#32` | 32 | `docs/rfcs/RFC-014_boot_gate_route_transcode_and_migrate.md` | rfc | major | awaiting:/approve |
 | `#33` | 33 | `docs/specs/SPEC-RING-DMA-ABI.md` | spec | minor | spec:green |
 | `#34` | 34 | `docs/specs/SPEC-HYBRID-REPLAY-TAPE.md` | spec | minor | spec:green |
-| `#35` | 35 | `docs/specs/SPEC-FLIGHT-RECORDER.md` | spec | minor | pending |
+| `#35` | 35 | `docs/specs/SPEC-FLIGHT-RECORDER.md` | spec | minor | spec:green |
 | `#37` | 37 | `docs/specs/SPEC-DIFF-LIFT.md` | spec | minor | pending |
 | `#38` | 38 | `docs/specs/SPEC-PROJECTION-DIAG-MAP.md` | spec | minor | pending |
 | `#39` | 39 | `docs/specs/SPEC-AIB-LARGE-LUT.md` | spec | minor | pending |
