@@ -49,7 +49,7 @@
 | `#42` | 42 | `docs/specs/INFRA-002_windows_macos_cross_dll_ci.md` | spec | minor | spec:green |
 | `#43` | 43 | `docs/specs/SPEC-ABI-SIGN-TRUST.md` | spec | minor | spec:green |
 | `#44` | 44 | `docs/specs/SPEC-SLANG-CAPSULE-ABI.md` | spec | minor | spec:green |
-| `#45` | 45 | `docs/specs/SPEC-BOOT-PROBE-CALIB.md` | spec | minor | pending |
+| `#45` | 45 | `docs/specs/SPEC-BOOT-PROBE-CALIB.md` | spec | minor | spec:green |
 | `#46` | 46 | `docs/specs/SPEC-CPP-SHIM-GEN.md` | spec | minor | spec:green |
 
 ## Milestone Epics
