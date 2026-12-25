@@ -279,7 +279,7 @@ async def main_workflow(scope):
                 f"   - `pub fn build_native_executable(nodes: &[TopNode], source_name: &str, out_exe: &std::path::Path, work_dir: &std::path::Path) -> Result<std::path::PathBuf, String>`:\n"
                 f"     - Writes `aion_std_io.h`, `aion_std_io.c`, and `generated.cpp` into `work_dir`.\n"
                 f"     - Compiles `aion_std_io.c` with `clang -std=c17 -O2 -c`, `generated.cpp` with `clang++ -std=c++23 -O2 -c`, and links with `clang++ -fuse-ld=mold -o <out_exe>` (`shell=False` / `std::process::Command::arg`, checked exit codes!).\n"
-                f"   - `#[cfg(test)]` unit test verifying `emit_cpp23` contains `#line`, `aion_write_stdout`, `std::array<std::uint8_t, 14>`, and `do {` single-exit pattern.\n"
+                f"   - `#[cfg(test)]` unit test verifying `emit_cpp23` contains `#line`, `aion_write_stdout`, `std::array<std::uint8_t, 14>`, and `do {{` single-exit pattern.\n"
                 f"4. `crates/aion-mcp/src/main.rs`: clean CLI with zero extra crates:\n"
                 f"   - `aion fmt <file.aion>` (parses + prints canonical `C1t_cc`)\n"
                 f"   - `aion hash <file.aion>` (prints JSON array of `{{id, contract_hash, oracle_hash, body_hash, policy_hash}}`)\n"
