@@ -876,6 +876,75 @@ fn emit_cpp_alu(op: &str, ty: &Type, a: &[String], overflow: Option<&str>) -> Op
                 Some(format!("static_cast<{ct}>(~({}))", a[0]))
             }
         }
+        "shl" if a.len() == 2 => {
+            let ut = unsigned_arith_type(ty);
+            let bits = match ty {
+                Type::U8 | Type::I8 => 8u32,
+                Type::U16 | Type::I16 => 16u32,
+                Type::U32 | Type::I32 => 32u32,
+                Type::U64 | Type::I64 => 64u32,
+                _ => return None,
+            };
+            if overflow == Some("wrap") {
+                Some(format!(
+                    "static_cast<{ct}>(static_cast<{ut}>({}) << (static_cast<std::uint64_t>({}) & {}ULL))",
+                    a[0], a[1], bits - 1
+                ))
+            } else {
+                Some(format!(
+                    "([&]() -> {ct} {{ const auto __sh = static_cast<std::uint64_t>({}); if (__sh >= {bits}ULL) std::abort(); return static_cast<{ct}>(static_cast<{ut}>({}) << __sh); }}())",
+                    a[1], a[0]
+                ))
+            }
+        }
+        "shr_u" if a.len() == 2 => {
+            let ut = unsigned_arith_type(ty);
+            let bits = match ty {
+                Type::U8 | Type::I8 => 8u32,
+                Type::U16 | Type::I16 => 16u32,
+                Type::U32 | Type::I32 => 32u32,
+                Type::U64 | Type::I64 => 64u32,
+                _ => return None,
+            };
+            if overflow == Some("wrap") {
+                Some(format!(
+                    "static_cast<{ct}>(static_cast<{ut}>({}) >> (static_cast<std::uint64_t>({}) & {}ULL))",
+                    a[0], a[1], bits - 1
+                ))
+            } else {
+                Some(format!(
+                    "([&]() -> {ct} {{ const auto __sh = static_cast<std::uint64_t>({}); if (__sh >= {bits}ULL) std::abort(); return static_cast<{ct}>(static_cast<{ut}>({}) >> __sh); }}())",
+                    a[1], a[0]
+                ))
+            }
+        }
+        "shr_s" if a.len() == 2 => {
+            let bits = match ty {
+                Type::U8 | Type::I8 => 8u32,
+                Type::U16 | Type::I16 => 16u32,
+                Type::U32 | Type::I32 => 32u32,
+                Type::U64 | Type::I64 => 64u32,
+                _ => return None,
+            };
+            let st = match bits {
+                8 => "std::int8_t",
+                16 => "std::int16_t",
+                32 => "std::int32_t",
+                _ => "std::int64_t",
+            };
+            if overflow == Some("wrap") {
+                Some(format!(
+                    "static_cast<{ct}>(static_cast<{st}>({}) >> (static_cast<std::uint64_t>({}) & {}ULL))",
+                    a[0], a[1], bits - 1
+                ))
+            } else {
+                Some(format!(
+                    "([&]() -> {ct} {{ const auto __sh = static_cast<std::uint64_t>({}); if (__sh >= {bits}ULL) std::abort(); return static_cast<{ct}>(static_cast<{st}>({}) >> __sh); }}())",
+                    a[1], a[0]
+                ))
+            }
+        }
+        "cast" if a.len() == 1 => Some(format!("static_cast<{ct}>({})", a[0])),
         _ => None,
     }
 }

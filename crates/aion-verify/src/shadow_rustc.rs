@@ -686,7 +686,20 @@ fn emit_expr_with_override(
         }
         Expr::Field { base, name } => {
             let base_rs = emit_expr_with_override(base, lt, env, override_name, override_expr);
-            format!("({base_rs}).{}", mangle_var(name))
+            let is_seq_len = name == "len"
+                && match base.as_ref() {
+                    Expr::SliceView { .. } | Expr::ArrayLit { .. } | Expr::ByteLit(_) => true,
+                    Expr::Ref(v) => matches!(
+                        env.iter().rev().find(|(k, _)| k.as_str() == v.as_str()).map(|(_, t)| t),
+                        Some(Type::Slice { .. } | Type::SliceMut { .. } | Type::Array { .. })
+                    ),
+                    _ => false,
+                };
+            if is_seq_len {
+                format!("(({base_rs}).len() as u64)")
+            } else {
+                format!("({base_rs}).{}", mangle_var(name))
+            }
         }
         Expr::EnumLit {
             enum_id,
