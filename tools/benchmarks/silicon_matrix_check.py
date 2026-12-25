@@ -48,7 +48,7 @@ extern "C" std::uint32_t mca_array_clamp_scale(
 LZ4_MCA_WRAPPER_CPP = r"""// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 #include "lz4_decode_aion.hpp"
 
-extern "C" std::int32_t mca_lz4_decompress_block(
+extern "C" __attribute__((flatten)) std::int32_t mca_lz4_decompress_block(
     AionSliceU8 src,
     AionSliceMutU8 dst,
     std::uint32_t src_len,
@@ -156,6 +156,16 @@ MCA_TARGETS = (
     )),
 )
 
+MCA_FALLBACK_SUBSTRS = {
+    "mca_lz4_decompress_block": "lz4__decompress_block",
+}
+
+MCA_MIN_ASM_LINES = {
+    "mca_lz4_decompress_block": 6,  # Reject 1-line jmp stubs; require > 5 instructions/lines.
+}
+
+TAIL_JMP_RE = re.compile(r"^\s*jmp\s+([A-Za-z0-9_.$]+)(?:@PLT)?\s*$", re.IGNORECASE)
+
 SKIP_ASM_PREFIXES = (
     ".cfi_",
     ".loc",
@@ -208,8 +218,8 @@ def check_cmd(cmd: list[str]) -> subprocess.CompletedProcess[bytes]:
     return proc
 
 
-def extract_function_asm(asm_text: str, symbol: str) -> str:
-    """Extract a function body cleanly from Intel-syntax clang assembly."""
+def _extract_raw_function_body(asm_text: str, symbol: str) -> list[str]:
+    """Extract cleaned instruction lines for a single assembly symbol label."""
     lines = asm_text.splitlines()
     start_idx: int | None = None
     label_re = re.compile(rf"^{re.escape(symbol)}:\s*(?:#.*)?$")
@@ -250,7 +260,87 @@ def extract_function_asm(asm_text: str, symbol: str) -> str:
 
     if not body:
         raise ValueError(f"extracted empty assembly body for symbol: {symbol}")
-    return "\t.intel_syntax noprefix\n" + "\n".join(body) + "\n"
+    return body
+
+
+def _is_tail_jmp_stub(body: list[str]) -> str | None:
+    if len(body) != 1:
+        return None
+    m = TAIL_JMP_RE.match(body[0])
+    return m.group(1) if m else None
+
+
+def _find_matching_non_stub_symbol(
+    asm_text: str,
+    substr: str,
+    exclude: set[str],
+) -> tuple[str, list[str]] | None:
+    label_re = re.compile(
+        rf"^([A-Za-z0-9_.$]*{re.escape(substr)}[A-Za-z0-9_.$]*):\s*(?:#.*)?$"
+    )
+    for line in asm_text.splitlines():
+        m = label_re.match(line)
+        if not m:
+            continue
+        cand = m.group(1)
+        if cand in exclude:
+            continue
+        try:
+            cand_body = _extract_raw_function_body(asm_text, cand)
+        except ValueError:
+            continue
+        if _is_tail_jmp_stub(cand_body) is None:
+            return cand, cand_body
+    return None
+
+
+def extract_function_asm_resolved(
+    asm_text: str,
+    symbol: str,
+    fallback_substr: str | None = None,
+    max_hops: int = 4,
+) -> tuple[str, str]:
+    """Extract a function body cleanly, following 1-line tail-call jmp stubs."""
+    current = symbol
+    visited: set[str] = set()
+    body: list[str] = []
+
+    for _ in range(max_hops + 1):
+        visited.add(current)
+        body = _extract_raw_function_body(asm_text, current)
+        target = _is_tail_jmp_stub(body)
+        if target is None:
+            break
+        if target not in visited:
+            try:
+                _extract_raw_function_body(asm_text, target)
+                current = target
+                continue
+            except ValueError:
+                pass
+        if fallback_substr:
+            found = _find_matching_non_stub_symbol(asm_text, fallback_substr, visited)
+            if found is not None:
+                current, body = found
+                break
+        raise ValueError(
+            f"extracted 1-line tail-call stub for symbol '{symbol}' (jmp {target})"
+        )
+    else:
+        raise ValueError(
+            f"exceeded tail-call resolution hops ({max_hops}) for symbol: {symbol}"
+        )
+
+    if _is_tail_jmp_stub(body) is not None:
+        raise ValueError(f"resolved symbol '{current}' for '{symbol}' is still a 1-line jmp stub")
+
+    return "\t.intel_syntax noprefix\n" + "\n".join(body) + "\n", current
+
+
+def extract_function_asm(asm_text: str, symbol: str) -> str:
+    """Extract a function body cleanly from Intel-syntax clang assembly."""
+    snippet, _ = extract_function_asm_resolved(asm_text, symbol)
+    return snippet
 
 
 def parse_mca_stdout(stdout_text: str) -> dict[str, int | float | None]:
@@ -318,6 +408,7 @@ def run_llvm_mca_part(
                 "unit": unit_name,
                 "source": rel_src,
                 "symbol": sym,
+                "resolved_symbol": sym,
                 "ok": False,
                 "error": "",
                 "warnings": "",
@@ -325,10 +416,22 @@ def run_llvm_mca_part(
                 "metrics": {},
             }
             try:
-                snippet = extract_function_asm(asm_text, sym)
+                snippet, resolved_sym = extract_function_asm_resolved(
+                    asm_text,
+                    sym,
+                    fallback_substr=MCA_FALLBACK_SUBSTRS.get(sym),
+                )
+                entry["resolved_symbol"] = resolved_sym
                 snippet_path = tmp_path / f"{sym}.s"
                 snippet_path.write_text(snippet, encoding="utf-8")
-                entry["asm_lines"] = len(snippet.splitlines()) - 1
+                asm_lines = len(snippet.splitlines()) - 1
+                entry["asm_lines"] = asm_lines
+                min_lines = MCA_MIN_ASM_LINES.get(sym, 1)
+                if asm_lines < min_lines:
+                    raise ValueError(
+                        f"extracted assembly for '{sym}' (resolved '{resolved_sym}') is too short: "
+                        f"{asm_lines} lines (expected >= {min_lines})"
+                    )
 
                 mca_cmd = [
                     mca_bin,
@@ -444,6 +547,7 @@ def run_arm64_qemu_part(
         host_cxx,
         "-std=c++23",
         "-O2",
+        "-ffp-contract=off",
         f"-I{tmp_path}",
         f"-I{runtime_inc}",
         str(driver_cpp),
@@ -459,6 +563,7 @@ def run_arm64_qemu_part(
         arm_cxx,
         "-std=c++23",
         "-O2",
+        "-ffp-contract=off",
     ]
     static_cmd = [
         *arm_base,
@@ -514,6 +619,7 @@ def run_arm64_qemu_part(
         "host_cxx": host_cxx,
         "arm_cxx": arm_cxx,
         "qemu_bin": qemu_bin,
+        "ffp_contract": "off",
         "link_mode": link_mode,
         "static_fallback_reason": static_fallback_reason,
         "qemu_cmd": qemu_cmd,
