@@ -2,9 +2,9 @@
 @intent("Increment bounded signed i32 with overflow-free proof")
 @provenance(human,1,aion.init)
 @effects(pure)
+@fp(strict)
 @requires(alu::and<bool>(alu::ge_s<bool>(x,i32(0)),alu::lt_s<bool>(x,i32(1000))))
 @ensures(alu::eq<bool>(out,alu::add<i32>(x,i32(1))[overflow=trap]))
-@fp(strict)
 fn math.safe_inc(x:i32)->out:i32{
   alu::add<i32>(x,i32(1))[overflow=trap]
 }

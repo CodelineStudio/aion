@@ -5,6 +5,19 @@ This project adheres to [Semantic Versioning](https://semver.org/) under the AIO
 
 ## [Unreleased]
 
+### Wave 7 — LZ4 16B SIMD, Strict `-Werror`, Atomic 8B Flight Recorder, Idiom DB & `aion schema --llg` (`0a1595e`..`c0bcff7`)
+- **LZ4 SIMD Performance (`examples/lz4_decode.aion`):** Added 16B SIMD bulk copy fast path (`offset>=16` guard with scalar tails) reaching `12,639.9 MB/s` (`92.7%` of `liblz4` on compressible `big_clen=338` block), validated with `1M` valid + `100k` garbage differential fuzzing (`95ec8e1`, `#64`).
+- **Strict `-Werror` C++23 Codegen (`crates/aion-codegen-cpu/src/cpp.rs`):** Fixed `-Wparentheses-equality` so emitted C++23 compiles cleanly under strict `-Werror` (`bc2225e`, `#65`).
+- **Atomic 8B Flight Recorder (`crates/aion-runtime`):** Added TSan-verified atomic 8B Flight Recorder (`c/aion_flight_recorder.h`, `c/aion_flight_recorder.c`, safe Rust wrapper) with `begin_idx` `seq_cst` fence (`bc2225e`, `c0bcff7`, `#66`).
+- **Verified Idiom DB & `llguidance`-Native Schema (`crates/aion-mcp`, `tools/benchmarks/`):** Added builtin/JSONL Verified Idiom DB (`idioms.rs`, `aion idioms`, `aion_query_idioms`) and `aion schema --llg` emitting `llguidance 1.11.0`-native `anyOf` JSON Schema in `1.298 ms` (`0a1595e`, `#67`, `#68`).
+- **Pipeline (`tools/pipeline/`):** Committed `phase_b_wave7_workflow.py` (`c0bcff7`).
+
+### Wave 6 — `bounds_proved` Receipts, `build-mix --lib` Cache, C `char`/`size_t` Import & Pure LZ4 Decoder (`9bb0264`..`f0b48fb`)
+- **Sound Bounds-Check Elision (`crates/aion-codegen-cpu`, `crates/aion-verify`):** Added `CodegenOptions.bounds_proved_nodes` gating `index_get<false>`/`vload<false>`/`vstore<false>` strictly on `NodeReceipt.bounds_proved` (keeping bounds checks in contracts and never eliding on Tier-1 alone) (`9bb0264`, `2266078`, `f0b48fb`, `#59`).
+- **Incremental Mix Library Cache (`crates/aion-mcp`):** Added `aion build-mix <file.aim> --lib [--out-dir=<dir>] [--verify]` with hardened BLAKE3 cache keying (`2266078`, `f0b48fb`, `#60`).
+- **C Header Import (`crates/aion-codegen-cpu/src/header_import.rs`):** Added C `char`/`const char*`/`size_t`/`ptrdiff_t` support (`9bb0264`, `#62`).
+- **LZ4 Decoder & `llguidance` Bench (`examples/`, `tools/`):** Added pure AION LZ4 block decoder (`examples/lz4_decode.aion`, `#58`), `tools/benchmarks/llguidance_b2_bench.py` (`cd15fe7`, `#61`), and `tools/pipeline/phase_b_wave6_workflow.py` (`f0b48fb`).
+
 ### Wave 5 — `B2-obj` Round-Trip, `.ain`/`.aim` Mix Loader, `:epoch-arena`, `libclang` Import & Hardening (HEAD `038e9e9` + Wave 5)
 - **AST & `B2-obj` codec (`crates/aion-ir`):**
   - Added `decode_b2_obj(&serde_json::Value) -> Result<TopNode, AionDiagnostic>` as the bijection inverse of `encode_b2_obj`, re-exported at the crate root.

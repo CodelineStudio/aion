@@ -54,6 +54,16 @@ pub fn builtin_verified_idioms() -> Vec<IdiomEntry> {
             verified_tier: "Tier2FuzzSanitized".to_owned(),
         },
         IdiomEntry {
+            id: "lz4.decompress_block_simd16".to_owned(),
+            intent_sig: "Decompress raw LZ4 block with 16B SIMD bulk copy fast path (offset>=16 guard, compressible big_clen=338 block)".to_owned(),
+            ast_pattern: "for li in 0..lit_len/16: simd::vstore<u8,16>(dst,op+li*16,simd::vload<u8,16>(src,ip+li*16)); if(offset>=16){for mi in 0..match_len/16: simd::vstore<u8,16>(dst,op+mi*16,simd::vload<u8,16>(dst,match_pos+mi*16))}else{byte copy}; scalar tails".to_owned(),
+            target_silicon: "znver4".to_owned(),
+            metric_name: "throughput".to_owned(),
+            metric_value: 12639.9,
+            unit: "MB/s".to_owned(),
+            verified_tier: "Tier2FuzzSanitized".to_owned(),
+        },
+        IdiomEntry {
             id: "math.safe_inc_bounded".to_owned(),
             intent_sig: "Increment bounded signed i32 (0 <= x < 1000) with overflow-free SMT proof".to_owned(),
             ast_pattern: "@requires(x>=0 && x<1000) @ensures(out==x+1) alu::add<i32>(x,i32(1))[overflow=trap]".to_owned(),
@@ -192,7 +202,7 @@ mod tests {
     #[test]
     fn builtin_idioms_contain_verified_measurements() {
         let builtins = builtin_verified_idioms();
-        assert_eq!(builtins.len(), 4);
+        assert_eq!(builtins.len(), 5);
 
         let dot = builtins
             .iter()
@@ -222,6 +232,17 @@ mod tests {
         assert_eq!(lz4.unit, "MB/s");
         assert_eq!(lz4.verified_tier, "Tier2FuzzSanitized");
 
+        let lz4_simd = builtins
+            .iter()
+            .find(|e| e.id == "lz4.decompress_block_simd16")
+            .expect("lz4.decompress_block_simd16");
+        assert_eq!(lz4_simd.target_silicon, "znver4");
+        assert_eq!(lz4_simd.metric_name, "throughput");
+        assert_eq!(lz4_simd.metric_value, 12639.9);
+        assert_eq!(lz4_simd.unit, "MB/s");
+        assert_eq!(lz4_simd.verified_tier, "Tier2FuzzSanitized");
+        assert!(lz4_simd.intent_sig.contains("big_clen=338"));
+
         let inc = builtins
             .iter()
             .find(|e| e.id == "math.safe_inc_bounded")
@@ -235,7 +256,7 @@ mod tests {
     #[test]
     fn query_filters_by_silicon_and_ranks_matches() {
         let all_sorted = query_idioms("", None, None);
-        assert_eq!(all_sorted.len(), 4);
+        assert_eq!(all_sorted.len(), 5);
         assert_eq!(all_sorted[0].id, "math.safe_inc_bounded");
 
         let avx = query_idioms("VFMA", Some("ZNVER4-AVX512"), None);
@@ -243,7 +264,7 @@ mod tests {
         assert_eq!(avx[0].id, "vec.dot_f32_avx512");
 
         let znver4 = query_idioms("", Some("znver4"), None);
-        assert_eq!(znver4.len(), 3);
+        assert_eq!(znver4.len(), 4);
         assert!(znver4.iter().all(|e| e.target_silicon.contains("znver4")));
 
         let no_match = query_idioms("lz4", Some("esbmc-8.9.0"), None);

@@ -10,31 +10,31 @@
 
 ## Workspace Crate Map (6 Rust `2024` Crates + C17/C++23 Runtime)
 1. `crates/aion-ir` — Canonical `C1t_cc` `.aion`/`.ain`/`.aim` AST & mix loader (`MixManifest`, `load_mix_manifest`), `B2-obj` bijection (`encode_b2_obj`/`decode_b2_obj`), 4-way `BLAKE3-256`, effect-lattice & specialist-lock checks.
-2. `crates/aion-verify` — Shadow `rustc`, live `ESBMC 8.9.0` Tier-1 proofs, Tier-2 `ASan`/`UBSan` fuzz harness (`Slice<u8>`/`SliceMut<u8>`/`Struct`/`Enum`), `has_proved_static_slice_bounds`, `<=250`-byte JSON counterexamples.
-3. `crates/aion-codegen-cpu` — Tier-gated C++23 & dual Rust emitters, Zen 4 `AVX-512` intrinsics, multi-ISA `isa-dylibs` builder (`avx512`/`avx2`/`scalar`, `mold` `55–67 ms`), `libclang` C header importer (`import_c_header`, `parse_clang_ast_json`).
+2. `crates/aion-verify` — Shadow `rustc`, live `ESBMC 8.9.0` Tier-1 proofs, Tier-2 `ASan`/`UBSan` fuzz harness (`Slice<u8>`/`SliceMut<u8>`/`Struct`/`Enum`), `has_proved_static_slice_bounds`, `NodeReceipt.bounds_proved`, `<=250`-byte JSON counterexamples.
+3. `crates/aion-codegen-cpu` — Tier-gated C++23 (`-Werror` clean, `bounds_proved_nodes` gating) & dual Rust emitters, Zen 4 `AVX-512` intrinsics, multi-ISA `isa-dylibs` builder (`mold` `55–67 ms`), `libclang` C header importer (`header_import.rs`: `char`/`size_t`/`ptrdiff_t`).
 4. `crates/aion-codegen-accel` — `Slang`/`SPIR-V` backend (`spirv-check`) and RTX 5090 `cuda-sm120` backend (`<=1536 MB` cap), supporting mixed CUDA/Slang modules.
-5. `crates/aion-runtime` — C17 boot silicon probe (`109 µs`), C17 `:epoch-arena` (`aion_epoch_arena.h`/`.c`), safe zero-`unsafe` 64-byte-aligned Rust `EpochArena` wrapper.
-6. `crates/aion-mcp` — `llguidance 1.11.0`-compatible Draft 2020-12 `B2-obj` JSON Schema, role-isolated stdio MCP server (`aion_decode_b2`, `aion_validate_b2`, `aion_apply_specialist_edit`, `aion_verify_node`, `aion_emit_view`), and `aion` CLI (`decode-b2`, `build-mix`, `import-header`, `build-capsule`, `probe`, `spirv-check`, `gpu-check`).
+5. `crates/aion-runtime` — C17 boot silicon probe (`109 µs`), C17 `:epoch-arena` (`aion_epoch_arena.h`/`.c`), TSan-verified atomic 8B Flight Recorder (`aion_flight_recorder.h`/`.c`, `begin_idx` `seq_cst` fence), safe zero-`unsafe` Rust wrappers.
+6. `crates/aion-mcp` — `aion schema --llg` (`1.298 ms` native `anyOf` for `llguidance 1.11.0`), Verified Idiom DB (`idioms.rs`, `aion idioms`, `aion_query_idioms`), role-isolated stdio MCP server, and `aion` CLI (`decode-b2`, `build-mix --lib`, `import-header`, `build-capsule`, `probe`, `spirv-check`, `gpu-check`).
 
-## Shipped Snapshot (Waves 1–5 through `038e9e9` + Wave 5)
+## Shipped Snapshot (Waves 1–7 through `c0bcff7`)
 | Area | Status | Key Shipped Evidence |
 | :--- | :--- | :--- |
-| Canonical `C1t_cc` + `B2-obj` | Shipped | `encode_b2_obj`/`decode_b2_obj` round-trip, `validate-b2`/`decode-b2`/`aion_decode_b2`, `llguidance 1.11.0`-compatible Draft 2020-12 schema. |
-| Mix Modules (`.ain`/`.aim`) | Shipped | `MixManifest` + `load_mix_manifest` (rejects `..`, abs paths, symlinks, dup IDs, effect violations), `aion build-mix`, `examples/mix_demo/`. |
-| Verification & Fuzzing | Shipped | Shadow `rustc` (incl. `.len()`), live `ESBMC 8.9.0`, `ASan`/`UBSan` fuzz (`Slice<u8>`/`SliceMut<u8>`/`Struct`/`Enum`), `has_proved_static_slice_bounds`, `@effects(pure)` default on `struct`/`enum` (`038e9e9`). |
-| `:epoch-arena` & FFI Import | Shipped | C17 `aion_epoch_arena.h`/`.c` + safe Rust `EpochArena`; `libclang` `import_c_header` + `aion import-header`. |
-| CPU Capsules & Performance | Shipped | Proved loop-index `AVX-512` `180.0 ns` vs C++23 `194.4 ns`; `isa-dylibs` (`avx512`/`avx2`/`scalar`) via `mold` in `55–67 ms`; `109 µs` boot silicon probe. |
-| GPU Backends | Shipped | `Slang`/`SPIR-V` (`spirv-check`) and RTX 5090 `cuda-sm120` (`gpu-check`, `<=1536 MB` cap). |
-| Differential & A/B Validation | Shipped | `examples/crc32c_codec.aion` (`1M` differential fuzz, 4/4 receipts); 24-trial blind A/B reliability benchmark (`ab_reliability_bench.py`) & hard A/B bench (`ab_hard_bench.py`). |
+| Canonical `C1t_cc` + `B2-obj` | Shipped | `encode_b2_obj`/`decode_b2_obj`, `aion schema --llg` (`1.298 ms` native `anyOf`), `llguidance_b2_bench.py`. |
+| Mix Modules (`.ain`/`.aim`) | Shipped | `MixManifest` + `load_mix_manifest`, `build-mix --lib` with hardened BLAKE3 cache key, `examples/mix_demo/`. |
+| Verification & Fuzzing | Shipped | Shadow `rustc`, `ESBMC 8.9.0`, `ASan`/`UBSan` fuzz, `bounds_proved` receipts + `bounds_proved_nodes` gating, strict `-Werror` (`-Wparentheses-equality` fixed). |
+| Runtime, Arena & FFI | Shipped | `109 µs` boot probe, `:epoch-arena`, TSan-verified atomic 8B Flight Recorder (`seq_cst` fence), `header_import.rs` (`char`/`size_t`/`ptrdiff_t`). |
+| CPU Capsules & Kernels | Shipped | `AVX-512` dot `180.0 ns` vs C++23 `194.4 ns`; LZ4 SIMD `12,639.9 MB/s` (`92.7%` of `liblz4`, `1M` valid + `100k` garbage diff fuzz); `isa-dylibs` (`55–67 ms`). |
+| Idiom DB & GPU Backends | Shipped | Verified Idiom DB (`idioms.rs`, `aion_query_idioms`); `Slang`/`SPIR-V` (`spirv-check`) and RTX 5090 `cuda-sm120` (`<=1536 MB` cap). |
+| Differential & A/B Validation | Shipped | `crc32c_codec.aion` (`1M` diff fuzz, 4/4 receipts); `lz4_decode.aion` (`1M` valid + `100k` garbage); A/B benches (`ab_reliability_bench.py`, `ab_hard_bench.py`). |
 
 ## Milestones
 
 | Milestone | Epic | Scope | Current Status & Hard Exit Gate |
 | :--- | :--- | :--- | :--- |
-| **v0.1.0** | `T01` | Canonical Graph Core, Dual C++23/Rust Emitter, `llguidance` Grammar & Role-Isolated MCP | **Core shipped (Waves 1–5):** `C1t_cc`, `B2-obj` + `decode-b2`, `llguidance 1.11.0` schema, role-isolated MCP, `.ain`/`.aim` `build-mix`, `mold` `55–67 ms` `isa-dylibs`. Gate: 10k `proptest` AST equivalence & `<400`-token avg `.ain` projection. |
-| **v0.2.0** | `T02` | Shadow `rustc` Ownership, Tiered `ESBMC`+Fuzz Proofs, Static `:effects` & Capability Replay | **Core shipped (Waves 2–5):** shadow `rustc`, live `ESBMC 8.9.0`, `ASan`/`UBSan` fuzz (`Slice<u8>`/`Struct`/`Enum`), `has_proved_static_slice_bounds`, `<=250`-byte JSON counterexamples. Gate: 200+ seeded bugs caught, `<=300ms` median verify under `8GiB` `prlimit`, zero Tier-2 `[[assume]]` leaks. |
-| **v0.3.0** | `T03` | Zero-Tax C/C++ Native Bridge, Gate-Level DLL Discovery, Cross-DLL ABI & Differential Assimilation | **In progress (Wave 5):** `libclang` `import-header` + `crc32c_codec` `1M` diff fuzz shipped. Remaining gate: boot `PROT_READ` vtables, multi-version DLL isolation, zero cross-CRT `free()` UB, FFI guard pages. |
-| **v0.4.0** | `T04` | Whole-Path Silicon Capsules, `:epoch-arena`, Copy-and-Patch Immediates, `AVX-512` & Slang/CUDA `sm_120` | **In progress (Waves 3–5):** `109 µs` boot probe, `:epoch-arena`, `AVX-512` (`180.0 ns` vs C++23 `194.4 ns`), `isa-dylibs` (`55–67 ms`), `Slang`/`SPIR-V`, RTX 5090 `cuda-sm120` shipped. Remaining gate: QEMU `ARM64 NEON`, Copy-and-Patch baker, `:storage-layout` transcoders. |
+| **v0.1.0** | `T01` | Canonical Graph Core, Dual C++23/Rust Emitter, `llguidance` Grammar & Role-Isolated MCP | **Core shipped (Waves 1–7):** `C1t_cc`, `B2-obj`, `aion schema --llg` (`1.298 ms` native `anyOf`), Idiom DB, `build-mix --lib` BLAKE3 cache, `isa-dylibs`. Gate: 10k `proptest` AST equivalence & `<400`-token avg `.ain` projection. |
+| **v0.2.0** | `T02` | Shadow `rustc` Ownership, Tiered `ESBMC`+Fuzz Proofs, Static `:effects` & Capability Replay | **Core shipped (Waves 2–7):** shadow `rustc`, `ESBMC 8.9.0`, `ASan`/`UBSan` fuzz, `bounds_proved` receipts + sound elision gating, `-Werror` clean. Gate: 200+ seeded bugs caught, `<=300ms` median verify under `8GiB` `prlimit`, zero Tier-2 `[[assume]]` leaks. |
+| **v0.3.0** | `T03` | Zero-Tax C/C++ Native Bridge, Gate-Level DLL Discovery, Cross-DLL ABI & Differential Assimilation | **In progress (Waves 5–7):** `header_import.rs` (`char`/`size_t`/`ptrdiff_t`), `crc32c_codec` & `lz4_decode` (`1M` diff fuzz, `12,639.9 MB/s`). Remaining gate: boot `PROT_READ` vtables, multi-version DLL isolation, zero cross-CRT `free()` UB, FFI guard pages. |
+| **v0.4.0** | `T04` | Whole-Path Silicon Capsules, `:epoch-arena`, Copy-and-Patch Immediates, `AVX-512` & Slang/CUDA `sm_120` | **In progress (Waves 3–7):** `109 µs` boot probe, `:epoch-arena`, TSan-verified 8B Flight Recorder, `AVX-512` dot (`180.0 ns`), LZ4 SIMD (`92.7%` `liblz4`), `Slang`/`SPIR-V`, CUDA `sm_120`. Remaining gate: QEMU `ARM64 NEON`, Copy-and-Patch baker, `:storage-layout` transcoders. |
 | **v0.5.0** | `T05` | IREE Mini-Model Kernels, Evergreen `:lang-epoch` `AutoUpgrade`/`egglog` & Live Capsule Hot-Swap | **Planned:** zero-corruption live hot-swap across `8`→`16` lane `AoSoA` migration with epoch-quiescent drain; Epoch 1 corpus compiles cleanly on Epoch 2. |
 | **v1.0.0** | `T06` | Production ABI Freeze (`AionAbiV1`), 72h Adversarial Fuzz Audit & Benchmark Publication | **Planned (A/B harness seeded):** 24-trial blind A/B & hard A/B scripts shipped. Gate: 72h fuzz audit & full publication vs C++23, Rust, Blood, and Rattle. |
 
