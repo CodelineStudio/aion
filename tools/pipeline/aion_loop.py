@@ -142,16 +142,34 @@ def fetch_aion_tasks(client: VikunjaClient, manifest: dict[str, Any]) -> dict[in
     return tasks
 
 
+BOT_COMMENT_MARKERS = (
+    "data-aion-bot",
+    "Phase-A Critic Convergence",
+    "Human Review Summary",
+    "HARD-STOP: Critics converged",
+    "awaiting explicit human",
+)
+
+
 def has_human_approval(client: VikunjaClient, task_id: int) -> bool:
-    """Return True iff `kuncarous` has posted an explicit `/approve` comment."""
+    """Return True iff `kuncarous` posted a standalone human `/approve` command.
+
+    Strictly ignores bot-authored comments (since the REST API token may be scoped
+    to the same user account) and rejects `/approve` mentioned inline in prose.
+    """
     comments = client.list_comments(task_id)
     for c in comments:
         author = (c.get("author") or {}).get("username", "")
-        body = str(c.get("comment") or "")
-        # Strip HTML tags before checking exact /approve directive
-        plain = re.sub(r"<[^>]+>", " ", body)
-        if author == HUMAN_APPROVER_USERNAME and re.search(r"(^|\s)/approve(\s|$)", plain):
-            return True
+        if author != HUMAN_APPROVER_USERNAME:
+            continue
+        raw_body = str(c.get("comment") or "")
+        if any(marker in raw_body for marker in BOT_COMMENT_MARKERS):
+            continue
+        plain = html.unescape(re.sub(r"<[^>]+>", "\n", raw_body))
+        for line in plain.splitlines():
+            stripped = line.strip()
+            if re.match(r"^/approve(?:\s|$)", stripped):
+                return True
     return False
 
 
@@ -559,6 +577,7 @@ def commit_phase_a_synthesis(
     bullets_html = "".join(f"<li>{html.escape(b[:240])}</li>" for b in bullet_summary[:8])
     spawned_str = ", ".join(f"#{sid}" for sid in spawned_ids) if spawned_ids else "none"
     comment_html = (
+        f'<div data-aion-bot="1">'
         f"<h3>Phase-A Critic Convergence — {html.escape(key)}</h3>"
         f"<p>{status_banner}</p>"
         f"<ul>"
@@ -567,7 +586,7 @@ def commit_phase_a_synthesis(
         f"<li><strong>Critic Confidence:</strong> <code>{critic_confidence:.2f}</code></li>"
         f"<li><strong>Spawned Task IDs:</strong> <code>{html.escape(spawned_str)}</code></li>"
         f"{bullets_html}"
-        f"</ul>"
+        f"</ul></div>"
     )
     client.add_comment(task_id, comment_html)
 

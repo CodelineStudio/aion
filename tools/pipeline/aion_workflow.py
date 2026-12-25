@@ -520,10 +520,11 @@ async def run_phase_b_wave(client: VikunjaClient, manifest: dict, ready_cards: l
                     pass
             client.add_comment(
                 tid,
+                f'<div data-aion-bot="1">'
                 f"<h3>Human Review Summary — {m['key']}</h3>"
                 f"<ul><li><strong>Commit:</strong> <code>{m['sha']}</code></li>"
                 f"<li><strong>Rollback:</strong> <code>git revert -m 1 {m['sha']}</code></li>"
-                f"<li><strong>Coordinated Wave Build:</strong> PASS</li></ul>",
+                f"<li><strong>Coordinated Wave Build:</strong> PASS</li></ul></div>",
             )
     return {"ok": wave_res["ok"], "merged": merged, "wave_build": wave_res}
 
