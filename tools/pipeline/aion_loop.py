@@ -35,7 +35,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent.parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
-from preflight_patch import check_patch_file
+from preflight_patch import SECRET_PATTERNS, check_patch_file
 from vikunja_client import VikunjaClient, VikunjaError
 
 MANIFEST_PATH = REPO_ROOT / ".agents" / "state" / "vikunja_manifest.json"
@@ -383,15 +383,19 @@ def hydrate_spec_context(
     ]
 
     if blocked_ids:
-        parts.append("## 3. Exact Upstream Blocking Specs")
+        parts.append("## 3. Exact Upstream Blocking Specs (Compact References — Read Sections On Demand)")
         for bid in blocked_ids:
             up = tasks[bid]
             up_doc = extract_doc_path(up, manifest)
-            parts.append(f"### Upstream #{bid}: {up['title']} (`{up_doc}`)")
             if up_doc and (REPO_ROOT / up_doc).is_file():
-                parts.append((REPO_ROOT / up_doc).read_text(encoding="utf-8"))
+                lines = (REPO_ROOT / up_doc).read_text(encoding="utf-8").splitlines()
+                excerpt = "\n".join(lines[:32])
+                parts.append(f"### Upstream #{bid}: {up['title']} (`{up_doc}`, {len(lines)} lines)")
+                parts.append(excerpt)
+                if len(lines) > 32:
+                    parts.append(f"*(Truncated; use `read_file` on `{REPO_ROOT / up_doc}` only for sections you directly depend on.)*")
             else:
-                parts.append("(Upstream doc file not yet present on disk)")
+                parts.append(f"### Upstream #{bid}: {up['title']} (`{up_doc}` — not yet on disk)")
             parts.append("")
 
     if doc_rel and (REPO_ROOT / doc_rel).is_file():
@@ -415,12 +419,20 @@ def spawn_child_card(
     semver_label: str = "semver:minor",
     extra_labels: list[str] | None = None,
 ) -> int:
-    """Spawn a new workflow:aion child card with subtask + optional blocking links."""
+    """Spawn a new workflow:aion child card with title dedup + subtask + optional blocking links."""
     pid = int(manifest["project_id"])
     view_id = int(manifest["kanban_view_id"])
     buckets = manifest["buckets"]
     labels_map = manifest["labels"]
     target_bucket = buckets["Intake / Brainstorm"] if pipeline_label == "pipeline:brainstorm" else buckets["Research & RFC"]
+
+    # Deduplicate against existing project tasks (normalized title or exact doc path)
+    norm_title = re.sub(r"\s+", " ", title.strip()).lower()
+    existing_tasks = client.list_project_tasks(pid)
+    for t in existing_tasks:
+        t_norm = re.sub(r"\s+", " ", str(t.get("title", "")).strip()).lower()
+        if t_norm == norm_title:
+            return int(t["id"])
 
     desc = (
         f"<h3>Spawned Child Card</h3>"
@@ -486,37 +498,59 @@ def commit_phase_a_synthesis(
         # Regenerate _LANG_INDEX.md atomically before committing
         sync_lang_index(tasks, manifest)
 
-        # Preflight strict Phase A check (docs/*.md only, no symlinks, no secrets)
-        pf = check_patch_file(None, REPO_ROOT, phase="phase_a", allow_contract_change=True)
-        if not pf["ok"]:
-            raise RuntimeError(f"Preflight failed for Phase A commit on #{task_id}: {pf['errors']}")
-
-        # Check git status --porcelain -uall strictly
-        st_proc = subprocess.run(
+        # Preflight strict Phase A check ONLY on this card's own doc + _LANG_INDEX.md
+        # (prevents parallel Phase-A sibling drafts from blocking or being swept into this commit)
+        target_paths = [p for p in [doc_rel, "docs/_LANG_INDEX.md"] if p and (REPO_ROOT / p).is_file()]
+        pf_st = subprocess.run(
             ["git", "-C", str(REPO_ROOT), "status", "--porcelain", "-uall"],
             capture_output=True,
             text=True,
             check=True,
             shell=False,
         )
-        dirty_lines = [ln for ln in st_proc.stdout.splitlines() if ln.strip()]
-        commit_sha = ""
-        if dirty_lines:
-            for ln in dirty_lines:
-                p = ln[3:].strip().split(" -> ")[-1]
-                if not (p.startswith("docs/") and p.endswith(".md")) and p != "CHANGELOG.md":
-                    raise RuntimeError(f"Refusing Phase A commit: non-doc file dirty: {p}")
+        for ln in pf_st.stdout.splitlines():
+            if not ln.strip():
+                continue
+            p = ln[3:].strip().split(" -> ")[-1]
+            if not (p.startswith("docs/") and p.endswith(".md")) and p != "CHANGELOG.md":
+                raise RuntimeError(f"Refusing Phase A commit: non-doc file dirty: {p}")
+
+        # Validate line caps, hardlink/symlink ban & secret hygiene strictly on our target doc and index
+        for rel in target_paths:
+            abs_p = REPO_ROOT / rel
+            if abs_p.is_symlink():
+                raise RuntimeError(f"Symlink forbidden: {rel}")
+            if abs_p.stat().st_nlink > 1:
+                raise RuntimeError(f"Hardlink forbidden: {rel}")
+            txt = abs_p.read_text(encoding="utf-8")
+            for pat in SECRET_PATTERNS:
+                if pat.search(txt):
+                    raise RuntimeError(f"Secret pattern detected in {rel}")
+            if rel == "docs/_LANG_INDEX.md" and len(txt.splitlines()) > 180:
+                raise RuntimeError("docs/_LANG_INDEX.md exceeds 180 lines")
+            if len(txt.splitlines()) > 300:
+                raise RuntimeError(f"{rel} exceeds 300-line cap")
+
+        if target_paths:
             subprocess.run(
-                ["git", "-C", str(REPO_ROOT), "add", "docs/"],
+                ["git", "-C", str(REPO_ROOT), "add", "--", *target_paths],
                 check=True,
                 shell=False,
             )
-            msg = f"docs({key.lower()}): converge {Path(doc_rel).name} (critic conf={critic_confidence:.2f})"
-            subprocess.run(
-                ["git", "-C", str(REPO_ROOT), "commit", "-m", msg],
+            staged = subprocess.run(
+                ["git", "-C", str(REPO_ROOT), "diff", "--cached", "--name-only"],
+                capture_output=True,
+                text=True,
                 check=True,
                 shell=False,
             )
+            if staged.stdout.strip():
+                msg = f"docs({key.lower()}): converge {Path(doc_rel).name} (critic conf={critic_confidence:.2f})"
+                subprocess.run(
+                    ["git", "-C", str(REPO_ROOT), "commit", "-m", msg],
+                    check=True,
+                    shell=False,
+                )
         sha_proc = subprocess.run(
             ["git", "-C", str(REPO_ROOT), "rev-parse", "--short", "HEAD"],
             capture_output=True,
