@@ -1,0 +1,117 @@
+@epoch(1)
+@intent("Decompress a raw LZ4 block into dst with strict bounds checks")
+@provenance(human,1,aion.lz4)
+@effects(mem.arg_mut)
+@fp(strict)
+fn lz4.decompress_block(src:Slice<u8>,dst:SliceMut<u8>,src_len:u32,dst_cap:u32)->out:i32{
+  if(alu::gt_u<bool>(alu::cast<u64>(src_len),src.len)){
+    return i32(-1);
+  }
+  if(alu::gt_u<bool>(alu::cast<u64>(dst_cap),dst.len)){
+    return i32(-1);
+  }
+  if(alu::gt_u<bool>(src_len,u32(2147483647))){
+    return i32(-1);
+  }
+  if(alu::gt_u<bool>(dst_cap,u32(2147483647))){
+    return i32(-1);
+  }
+  let mut ip:u32=u32(0);
+  let mut op:u32=u32(0);
+  @max_iters(65536)
+  @decreases(alu::sub<u32>(src_len,ip))
+  while(alu::lt_u<bool>(ip,src_len)){
+    let tok:u8=src[ip]:u8;
+    set ip=alu::add<u32>(ip,u32(1))[overflow=trap];
+    let tok_u32:u32=alu::cast<u32>(tok);
+    let mut lit_len:u32=alu::shr_u<u32>(tok_u32,u32(4));
+    if(alu::eq<bool>(lit_len,u32(15))){
+      let mut lit_more:bool=true;
+      @max_iters(65536)
+      @decreases(alu::sub<u32>(src_len,ip))
+      while(lit_more){
+        if(alu::ge_u<bool>(ip,src_len)){
+          return i32(-1);
+        }
+        let lit_extra_u8:u8=src[ip]:u8;
+        set ip=alu::add<u32>(ip,u32(1))[overflow=trap];
+        let lit_extra:u32=alu::cast<u32>(lit_extra_u8);
+        if(alu::gt_u<bool>(lit_extra,alu::sub<u32>(u32(4294967295),lit_len)[overflow=trap])){
+          return i32(-1);
+        }
+        set lit_len=alu::add<u32>(lit_len,lit_extra)[overflow=trap];
+        if(alu::ne<bool>(lit_extra_u8,u8(255))){
+          set lit_more=false;
+        }
+      }
+    }
+    if(alu::gt_u<bool>(lit_len,alu::sub<u32>(src_len,ip)[overflow=trap])){
+      return i32(-1);
+    }
+    if(alu::gt_u<bool>(lit_len,alu::sub<u32>(dst_cap,op)[overflow=trap])){
+      return i32(-1);
+    }
+    for lk:u32 in u32(0)..lit_len{
+      let lit_src_idx:u32=alu::add<u32>(ip,lk)[overflow=trap];
+      let lit_dst_idx:u32=alu::add<u32>(op,lk)[overflow=trap];
+      let lit_b:u8=src[lit_src_idx]:u8;
+      set dst[lit_dst_idx]=lit_b;
+    }
+    set ip=alu::add<u32>(ip,lit_len)[overflow=trap];
+    set op=alu::add<u32>(op,lit_len)[overflow=trap];
+    if(alu::eq<bool>(ip,src_len)){
+      return alu::cast<i32>(op);
+    }
+    if(alu::lt_u<bool>(alu::sub<u32>(src_len,ip)[overflow=trap],u32(2))){
+      return i32(-1);
+    }
+    let off_lo:u32=alu::cast<u32>(src[ip]:u8);
+    let ip1:u32=alu::add<u32>(ip,u32(1))[overflow=trap];
+    let off_hi:u32=alu::shl<u32>(alu::cast<u32>(src[ip1]:u8),u32(8));
+    let offset:u32=alu::or<u32>(off_lo,off_hi);
+    set ip=alu::add<u32>(ip,u32(2))[overflow=trap];
+    if(alu::eq<bool>(offset,u32(0))){
+      return i32(-1);
+    }
+    if(alu::gt_u<bool>(offset,op)){
+      return i32(-1);
+    }
+    let match_nibble:u32=alu::and<u32>(tok_u32,u32(15));
+    let mut match_len:u32=alu::add<u32>(match_nibble,u32(4))[overflow=trap];
+    if(alu::eq<bool>(match_nibble,u32(15))){
+      let mut match_more:bool=true;
+      @max_iters(65536)
+      @decreases(alu::sub<u32>(src_len,ip))
+      while(match_more){
+        if(alu::ge_u<bool>(ip,src_len)){
+          return i32(-1);
+        }
+        let match_extra_u8:u8=src[ip]:u8;
+        set ip=alu::add<u32>(ip,u32(1))[overflow=trap];
+        let match_extra:u32=alu::cast<u32>(match_extra_u8);
+        if(alu::gt_u<bool>(match_extra,alu::sub<u32>(u32(4294967295),match_len)[overflow=trap])){
+          return i32(-1);
+        }
+        set match_len=alu::add<u32>(match_len,match_extra)[overflow=trap];
+        if(alu::ne<bool>(match_extra_u8,u8(255))){
+          set match_more=false;
+        }
+      }
+    }
+    if(alu::gt_u<bool>(match_len,alu::sub<u32>(dst_cap,op)[overflow=trap])){
+      return i32(-1);
+    }
+    let match_pos:u32=alu::sub<u32>(op,offset)[overflow=trap];
+    for mk:u32 in u32(0)..match_len{
+      let match_src_idx:u32=alu::add<u32>(match_pos,mk)[overflow=trap];
+      let match_dst_idx:u32=alu::add<u32>(op,mk)[overflow=trap];
+      let match_b:u8=dst[match_src_idx]:u8;
+      set dst[match_dst_idx]=match_b;
+    }
+    set op=alu::add<u32>(op,match_len)[overflow=trap];
+  }
+  if(alu::eq<bool>(src_len,u32(0))){
+    return i32(0);
+  }
+  return i32(-1);
+}
