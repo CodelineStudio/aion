@@ -208,7 +208,7 @@ def check_patch_file(
                 )
 
             # Fast stateless syntax checks
-            if rel.endswith(("_workflow.py", "_deep_loop.py")):
+            if rel.endswith(("_workflow.py", "_deep_loop.py", "_research_loop.py")):
                 try:
                     compile(text, str(abs_path), "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
                 except SyntaxError as exc:
