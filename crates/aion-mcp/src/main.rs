@@ -3,6 +3,7 @@
 
 #![recursion_limit = "256"]
 
+mod idioms;
 mod mcp;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -184,9 +185,31 @@ fn run() -> Result<(), CliError> {
             Ok(())
         }
         "schema" => {
-            let schema = mcp::b2_obj_json_schema();
+            let mut llg = false;
+            for arg in &args[1..] {
+                if arg == "--llg" {
+                    llg = true;
+                } else {
+                    return Err(CliError::Message(format!(
+                        "unexpected flag '{arg}' (usage: aion schema [--llg])"
+                    )));
+                }
+            }
+            let schema = if llg {
+                mcp::b2_obj_llg_schema()
+            } else {
+                mcp::b2_obj_json_schema()
+            };
             let json = serde_json::to_string_pretty(&schema)
                 .map_err(|e| format!("failed to serialize B2-obj schema: {e}"))?;
+            println!("{json}");
+            Ok(())
+        }
+        "idioms" => {
+            let iopts = parse_idioms_args(&args[1..])?;
+            let entries = idioms::query_idioms(iopts.query, iopts.silicon, iopts.store);
+            let json = serde_json::to_string_pretty(&entries)
+                .map_err(|e| format!("failed to serialize idioms: {e}"))?;
             println!("{json}");
             Ok(())
         }
@@ -370,6 +393,12 @@ struct ImportHeaderCliArgs<'a> {
     header: &'a str,
     lib_id: &'a str,
     semver: &'a str,
+}
+
+struct IdiomsCliArgs<'a> {
+    query: &'a str,
+    silicon: Option<&'a str>,
+    store: Option<&'a Path>,
 }
 
 fn prepare_codegen_options(
@@ -921,6 +950,52 @@ fn parse_import_header_args(rest: &[String]) -> Result<ImportHeaderCliArgs<'_>, 
     })
 }
 
+fn parse_idioms_args(rest: &[String]) -> Result<IdiomsCliArgs<'_>, String> {
+    let usage = "usage: aion idioms [--query=<q>] [--silicon=<s>] [--store=<path.jsonl>]";
+    let mut query = "";
+    let mut silicon: Option<&str> = None;
+    let mut store: Option<&Path> = None;
+    let mut i = 0;
+    while i < rest.len() {
+        let arg = rest[i].as_str();
+        if let Some(val) = arg.strip_prefix("--query=") {
+            query = val;
+            i += 1;
+        } else if arg == "--query" {
+            let val = rest.get(i + 1).ok_or_else(|| usage.to_owned())?;
+            query = val.as_str();
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--silicon=") {
+            silicon = Some(val);
+            i += 1;
+        } else if arg == "--silicon" {
+            let val = rest.get(i + 1).ok_or_else(|| usage.to_owned())?;
+            silicon = Some(val.as_str());
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--store=") {
+            if val.is_empty() {
+                return Err("--store value must not be empty".to_owned());
+            }
+            store = Some(Path::new(val));
+            i += 1;
+        } else if arg == "--store" {
+            let val = rest.get(i + 1).ok_or_else(|| usage.to_owned())?;
+            if val.is_empty() {
+                return Err("--store value must not be empty".to_owned());
+            }
+            store = Some(Path::new(val.as_str()));
+            i += 2;
+        } else {
+            return Err(format!("unexpected argument '{arg}' ({usage})"));
+        }
+    }
+    Ok(IdiomsCliArgs {
+        query,
+        silicon,
+        store,
+    })
+}
+
 fn parse_u64_flag(flag: &str, val: &str) -> Result<u64, String> {
     val.parse::<u64>()
         .map_err(|_| format!("invalid integer for {flag}: '{val}'"))
@@ -946,7 +1021,8 @@ fn print_usage() {
     eprintln!("  aion b2 <file.aion>");
     eprintln!("  aion validate-b2 <file.jsonl>");
     eprintln!("  aion decode-b2 <file.jsonl>");
-    eprintln!("  aion schema");
+    eprintln!("  aion schema [--llg]");
+    eprintln!("  aion idioms [--query=<q>] [--silicon=<s>] [--store=<path.jsonl>]");
     eprintln!("  aion mcp");
     eprintln!("  aion probe");
     eprintln!("  aion build-capsule <file.aion> [--out-dir=/opt/aion-build/capsule]");

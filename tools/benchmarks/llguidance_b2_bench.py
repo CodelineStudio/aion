@@ -62,6 +62,15 @@ def check_cmd(aion_bin: str, args: list[str]) -> bytes:
     return proc.stdout
 
 
+def count_json_key(obj: object, target: str) -> int:
+    if isinstance(obj, dict):
+        here = 1 if target in obj else 0
+        return here + sum(count_json_key(v, target) for v in obj.values())
+    if isinstance(obj, list):
+        return sum(count_json_key(item, target) for item in obj)
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Benchmark llguidance B2-obj schema compilation and C1t_cc bijection."
@@ -128,6 +137,42 @@ def main() -> int:
             grammar_valid = False
             grammar_error = f"{type(exc).__name__}: {exc}"
     grammar_validate_ms = (time.perf_counter() - t_val) * 1000.0
+
+    # 3b. Export and strictly compile native llguidance `anyOf` schema WITHOUT coerce_one_of=True.
+    llg_native_schema_valid = False
+    llg_native_compile_ms = 0.0
+    llg_native_error = ""
+    llg_native_schema_bytes = 0
+    llg_native_one_of_count = 0
+    llg_native_any_of_count = 0
+    try:
+        llg_schema_bytes = check_cmd(aion_bin, ["schema", "--llg"])
+        llg_native_schema_bytes = len(llg_schema_bytes)
+        llg_schema_text = llg_schema_bytes.decode("utf-8")
+        llg_schema_obj = json.loads(llg_schema_text)
+        llg_native_one_of_count = count_json_key(llg_schema_obj, "oneOf")
+        llg_native_any_of_count = count_json_key(llg_schema_obj, "anyOf")
+
+        t_native = time.perf_counter()
+        native_compiler = llguidance.JsonCompiler(coerce_one_of=False)
+        native_compiled = native_compiler.compile(llg_schema_text)
+        llg_native_compile_ms = (time.perf_counter() - t_native) * 1000.0
+
+        native_valid = llg_native_one_of_count == 0 and llg_native_any_of_count > 0
+        if not native_valid:
+            llg_native_error = (
+                f"expected zero oneOf and >0 anyOf keys "
+                f"(oneOf={llg_native_one_of_count}, anyOf={llg_native_any_of_count})"
+            )
+        elif callable(validate_fn):
+            native_err = validate_fn(native_compiled)
+            if native_err:
+                native_valid = False
+                llg_native_error = str(native_err)
+        llg_native_schema_valid = native_valid
+    except Exception as exc:  # pragma: no cover - version-dependent API
+        llg_native_schema_valid = False
+        llg_native_error = f"{type(exc).__name__}: {exc}"
 
     # 4. Encode, validate-b2, decode-b2, and check exact byte-for-byte fmt bijection.
     file_reports: list[dict[str, object]] = []
@@ -207,6 +252,12 @@ def main() -> int:
         "compiled_grammar_bytes": compiled_grammar_bytes,
         "grammar_valid": grammar_valid,
         "grammar_error": grammar_error,
+        "llg_native_schema_bytes": llg_native_schema_bytes,
+        "llg_native_one_of_count": llg_native_one_of_count,
+        "llg_native_any_of_count": llg_native_any_of_count,
+        "llg_native_schema_valid": llg_native_schema_valid,
+        "llg_native_compile_ms": round(llg_native_compile_ms, 3),
+        "llg_native_error": llg_native_error,
         "all_bijections_ok": all_bijections_ok,
         "totals": {
             "files": len(file_reports),
@@ -228,7 +279,7 @@ def main() -> int:
         "files": file_reports,
     }
     print(json.dumps(report, indent=2))
-    return 0 if (grammar_valid and all_bijections_ok) else 1
+    return 0 if (grammar_valid and llg_native_schema_valid and all_bijections_ok) else 1
 
 
 if __name__ == "__main__":
