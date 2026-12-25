@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <type_traits>
 
@@ -523,8 +524,12 @@ template <bool CheckBounds = true, std::size_t L, typename T>
         return out;
     }
 #endif
-    for (std::size_t i = 0; i < L; ++i) {
-        out.v[i] = base.ptr[idx + i];
+    if constexpr (std::is_trivially_copyable_v<T>) {
+        std::memcpy(out.v, base.ptr + idx, L * sizeof(T));
+    } else {
+        for (std::size_t i = 0; i < L; ++i) {
+            out.v[i] = base.ptr[idx + i];
+        }
     }
     return out;
 }
@@ -545,8 +550,12 @@ template <bool CheckBounds = true, std::size_t L, typename T>
         return out;
     }
 #endif
-    for (std::size_t i = 0; i < L; ++i) {
-        out.v[i] = base.ptr[idx + i];
+    if constexpr (std::is_trivially_copyable_v<T>) {
+        std::memcpy(out.v, base.ptr + idx, L * sizeof(T));
+    } else {
+        for (std::size_t i = 0; i < L; ++i) {
+            out.v[i] = base.ptr[idx + i];
+        }
     }
     return out;
 }
@@ -567,8 +576,12 @@ template <bool CheckBounds = true, std::size_t L, typename T, std::size_t N>
         return out;
     }
 #endif
-    for (std::size_t i = 0; i < L; ++i) {
-        out.v[i] = base[idx + i];
+    if constexpr (std::is_trivially_copyable_v<T>) {
+        std::memcpy(out.v, base.data() + idx, L * sizeof(T));
+    } else {
+        for (std::size_t i = 0; i < L; ++i) {
+            out.v[i] = base[idx + i];
+        }
     }
     return out;
 }
@@ -583,9 +596,7 @@ template <bool CheckBounds = true, std::size_t L>
         }
     }
     AionVec<std::uint8_t, L> out{};
-    for (std::size_t i = 0; i < L; ++i) {
-        out.v[i] = base.ptr[idx + i];
-    }
+    std::memcpy(out.v, base.ptr + idx, L);
     return out;
 }
 
@@ -599,9 +610,7 @@ template <bool CheckBounds = true, std::size_t L>
         }
     }
     AionVec<std::uint8_t, L> out{};
-    for (std::size_t i = 0; i < L; ++i) {
-        out.v[i] = base.ptr[idx + i];
-    }
+    std::memcpy(out.v, base.ptr + idx, L);
     return out;
 }
 
@@ -621,8 +630,12 @@ inline void vstore(
         return;
     }
 #endif
-    for (std::size_t i = 0; i < L; ++i) {
-        base.ptr[idx + i] = val.v[i];
+    if constexpr (std::is_trivially_copyable_v<T>) {
+        std::memcpy(base.ptr + idx, val.v, L * sizeof(T));
+    } else {
+        for (std::size_t i = 0; i < L; ++i) {
+            base.ptr[idx + i] = val.v[i];
+        }
     }
 }
 
@@ -642,8 +655,12 @@ inline void vstore(
         return;
     }
 #endif
-    for (std::size_t i = 0; i < L; ++i) {
-        base[idx + i] = val.v[i];
+    if constexpr (std::is_trivially_copyable_v<T>) {
+        std::memcpy(base.data() + idx, val.v, L * sizeof(T));
+    } else {
+        for (std::size_t i = 0; i < L; ++i) {
+            base[idx + i] = val.v[i];
+        }
     }
 }
 
@@ -657,9 +674,7 @@ inline void vstore(
             __builtin_trap();
         }
     }
-    for (std::size_t i = 0; i < L; ++i) {
-        base.ptr[idx + i] = val.v[i];
-    }
+    std::memcpy(base.ptr + idx, val.v, L);
 }
 
 template <typename T, std::size_t L>
