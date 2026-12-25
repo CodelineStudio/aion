@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //! `aion-runtime`: Boot silicon/DLL gate, arenas, `AionAbiV1` shims & flight recorder.
 
+pub mod hotswap;
+
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -332,6 +334,16 @@ pub fn hwloc_probe_h_source() -> &'static str {
 /// Embedded C17 source for the dynamic `libhwloc.so.15` cache/CCD topology probe.
 pub fn hwloc_probe_c_source() -> &'static str {
     include_str!("../c/aion_hwloc_probe.c")
+}
+
+/// Embedded C17 header for the copy-and-patch RW->RX stencil baker.
+pub fn stencil_baker_h_source() -> &'static str {
+    include_str!("../c/aion_stencil_baker.h")
+}
+
+/// Embedded C17 source for the copy-and-patch RW->RX stencil baker.
+pub fn stencil_baker_c_source() -> &'static str {
+    include_str!("../c/aion_stencil_baker.c")
 }
 
 /// Fixed 8-byte execution telemetry record stored in the flight-recorder ring buffer.
@@ -715,5 +727,46 @@ mod tests {
         assert!(hc.contains("hwloc_get_type_depth"));
         assert!(hc.contains("hwloc_get_nbobjs_by_depth"));
         assert!(hc.contains("dlclose"));
+    }
+
+    #[test]
+    fn stencil_baker_sources_are_spdx_wx_safe_and_complete() {
+        let sh = stencil_baker_h_source();
+        let sc = stencil_baker_c_source();
+        assert!(sh.starts_with("// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception"));
+        assert!(sc.starts_with("// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception"));
+
+        assert!(sh.contains("extern \"C\""));
+        assert!(sh.contains("AionBakedStencil"));
+        assert!(sh.contains("aion_stencil_bake_ge_threshold"));
+        assert!(sh.contains("aion_stencil_exec"));
+        assert!(sh.contains("aion_stencil_free"));
+
+        // Strictly forbid RWX mappings anywhere in the embedded header or source.
+        let rwx_patterns = [
+            "PROT_WRITE | PROT_EXEC",
+            "PROT_EXEC | PROT_WRITE",
+            "PROT_WRITE|PROT_EXEC",
+            "PROT_EXEC|PROT_WRITE",
+        ];
+        for pat in &rwx_patterns {
+            assert!(
+                !sh.contains(pat),
+                "stencil baker header contains forbidden RWX literal: {pat}"
+            );
+            assert!(
+                !sc.contains(pat),
+                "stencil baker source contains forbidden RWX literal: {pat}"
+            );
+        }
+
+        assert!(sc.contains("mmap"));
+        assert!(sc.contains("PROT_READ | PROT_WRITE"));
+        assert!(sc.contains("mprotect"));
+        assert!(sc.contains("PROT_READ | PROT_EXEC"));
+        assert!(sc.contains("munmap"));
+        assert!(sc.contains("aion_stencil_bake_ge_threshold"));
+        assert!(sc.contains("aion_stencil_exec"));
+        assert!(sc.contains("aion_stencil_free"));
     }
 }
