@@ -53,7 +53,7 @@
 | `#46` | 46 | `docs/specs/SPEC-CPP-SHIM-GEN.md` | spec | minor | spec:green |
 | `#48` | 48 | `docs/specs/SPEC-EGGLOG-RULESET.md` | spec | minor | spec:green |
 | `#49` | 49 | `docs/specs/SPEC-MINI-MODEL-IREE.md` | spec | minor | spec:green |
-| `#50` | 50 | `docs/specs/SPEC-LIVE-SWAP-SHADOW.md` | spec | minor | pending |
+| `#50` | 50 | `docs/specs/SPEC-LIVE-SWAP-SHADOW.md` | spec | minor | spec:green |
 
 ## Milestone Epics
 - `T01` (#1): [Epic] v0.1.0 — Canonical Graph Core, Dual C++23/Rust Emitter & Role-Isolated MCP
