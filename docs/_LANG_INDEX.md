@@ -34,7 +34,7 @@
 | `T26` | 26 | `docs/specs/SPEC-002_syntax_extensibility_and_epoch_evolution.md` | rfc | major | awaiting:/approve |
 | `T27` | 27 | `docs/research/03_canonical_braced_and_tuple_codec.md` | research | minor | spec:green |
 | `T28` | 28 | `docs/rfcs/RFC-011_c1t_cc_codec_and_safety_syntax.md` | rfc | major | pending |
-| `T29` | 29 | `docs/research/04_syntax_safety_and_missing_constructs.md` | research | minor | pending |
+| `T29` | 29 | `docs/research/04_syntax_safety_and_missing_constructs.md` | research | minor | spec:green |
 | `#30` | 30 | `docs/rfcs/RFC-012_const_tables_and_unit_newtypes.md` | rfc | major | pending |
 | `#31` | 31 | `docs/rfcs/RFC-013_control_flow_return_try_and_loop_proofs.md` | rfc | major | pending |
 | `#32` | 32 | `docs/rfcs/RFC-014_boot_gate_route_transcode_and_migrate.md` | rfc | major | pending |
