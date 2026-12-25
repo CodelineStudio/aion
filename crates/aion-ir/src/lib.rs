@@ -6,6 +6,7 @@ mod format;
 mod hash;
 mod mix;
 mod parser;
+pub mod upgrade;
 
 use serde::{Deserialize, Serialize};
 
