@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-//! `aion` CLI & MCP server entry point (`v0.2` Wave 2).
+//! `aion` CLI & MCP server entry point (`v0.2` Wave 3).
+
+mod mcp;
 
 use std::collections::BTreeMap;
 use std::env;
@@ -15,6 +17,7 @@ use aion_ir::{
 use aion_verify::{VerificationTier, VerifyConfig, verify_module};
 
 const DEFAULT_GEN_DIR: &str = "/opt/aion-build/gen";
+const DEFAULT_GPU_DIR: &str = "/opt/aion-build/gpu";
 
 enum CliError {
     Message(String),
@@ -90,11 +93,22 @@ fn run() -> Result<(), CliError> {
             }
             Ok(())
         }
+        "schema" => {
+            let schema = mcp::b2_obj_json_schema();
+            let json = serde_json::to_string_pretty(&schema)
+                .map_err(|e| format!("failed to serialize B2-obj schema: {e}"))?;
+            println!("{json}");
+            Ok(())
+        }
+        "mcp" => {
+            mcp::run_stdio_mcp_server()?;
+            Ok(())
+        }
         "view" => {
             let file = require_arg(
                 &args,
                 1,
-                "usage: aion view <file.aion> --lang=cpp23|rust [--tier=1|2]",
+                "usage: aion view <file.aion> --lang=cpp23|rust|cuda|slang [--tier=1|2]",
             )?;
             let (lang, tier) = parse_view_flags(&args[2..])?;
             let nodes = load_module(file)?;
@@ -105,15 +119,35 @@ fn run() -> Result<(), CliError> {
             let rendered = match lang {
                 "cpp23" => aion_codegen_cpu::emit_cpp23_with_options(&nodes, file, &opts),
                 "rust" => aion_codegen_cpu::emit_rust(&nodes, file, &opts),
+                "cuda" => aion_codegen_accel::emit_cuda(&nodes, file),
+                "slang" => aion_codegen_accel::emit_slang(&nodes, file),
                 other => {
                     return Err(CliError::Message(format!(
-                        "unsupported view language: {other} (expected cpp23 or rust)"
+                        "unsupported view language: {other} (expected cpp23, rust, cuda, or slang)"
                     )));
                 }
             }
             .map_err(|diag| diag.to_json_capped())?;
             print!("{rendered}");
             Ok(())
+        }
+        "gpu-check" => {
+            let (file, mem_cap_mb) = parse_gpu_check_args(&args[1..])?;
+            let nodes = load_module(file)?;
+            let report = aion_codegen_accel::run_cuda_sm120_check(
+                &nodes,
+                file,
+                Path::new(DEFAULT_GPU_DIR),
+                mem_cap_mb,
+            )?;
+            let json = serde_json::to_string_pretty(&report)
+                .map_err(|e| format!("failed to serialize GPU check report: {e}"))?;
+            println!("{json}");
+            if report.ok {
+                Ok(())
+            } else {
+                Err(CliError::Silent)
+            }
         }
         "verify" => {
             let opts = parse_verify_args(&args[1..])?;
@@ -223,7 +257,7 @@ fn require_arg<'a>(args: &'a [String], idx: usize, usage: &str) -> Result<&'a st
 }
 
 fn parse_view_flags(rest: &[String]) -> Result<(&str, CodegenTier), String> {
-    let usage = "usage: aion view <file.aion> --lang=cpp23|rust [--tier=1|2]";
+    let usage = "usage: aion view <file.aion> --lang=cpp23|rust|cuda|slang [--tier=1|2]";
     let mut lang: Option<&str> = None;
     let mut tier = CodegenTier::Tier2FuzzSanitized;
     let mut i = 0;
@@ -247,8 +281,42 @@ fn parse_view_flags(rest: &[String]) -> Result<(&str, CodegenTier), String> {
             return Err(format!("unexpected argument '{arg}' ({usage})"));
         }
     }
-    let lang = lang.ok_or_else(|| format!("missing --lang=cpp23|rust ({usage})"))?;
+    let lang = lang.ok_or_else(|| format!("missing --lang=cpp23|rust|cuda|slang ({usage})"))?;
     Ok((lang, tier))
+}
+
+fn parse_gpu_check_args(rest: &[String]) -> Result<(&str, u32), String> {
+    let usage = "usage: aion gpu-check <file.aion> [--mem-cap-mb=1536]";
+    let mut file: Option<&str> = None;
+    let mut mem_cap_mb = aion_codegen_accel::CUDA_TEST_MEM_CAP_MB;
+    let mut i = 0;
+    while i < rest.len() {
+        let arg = rest[i].as_str();
+        if let Some(val) = arg.strip_prefix("--mem-cap-mb=") {
+            mem_cap_mb = parse_u64_flag("--mem-cap-mb", val)?
+                .try_into()
+                .map_err(|_| "--mem-cap-mb exceeds u32::MAX".to_owned())?;
+            i += 1;
+        } else if arg == "--mem-cap-mb" {
+            let val = rest.get(i + 1).ok_or_else(|| usage.to_owned())?;
+            mem_cap_mb = parse_u64_flag("--mem-cap-mb", val)?
+                .try_into()
+                .map_err(|_| "--mem-cap-mb exceeds u32::MAX".to_owned())?;
+            i += 2;
+        } else if arg.starts_with('-') {
+            return Err(format!("unexpected flag '{arg}' ({usage})"));
+        } else if file.is_none() {
+            file = Some(arg);
+            i += 1;
+        } else {
+            return Err(format!("unexpected positional argument '{arg}' ({usage})"));
+        }
+    }
+    if mem_cap_mb == 0 {
+        return Err("--mem-cap-mb must be > 0".to_owned());
+    }
+    let file = file.ok_or_else(|| usage.to_owned())?;
+    Ok((file, mem_cap_mb))
 }
 
 fn parse_tier(val: &str) -> Result<CodegenTier, String> {
@@ -395,7 +463,10 @@ fn print_usage() {
     eprintln!("  aion fmt <file.aion>");
     eprintln!("  aion hash <file.aion>");
     eprintln!("  aion b2 <file.aion>");
-    eprintln!("  aion view <file.aion> --lang=cpp23|rust [--tier=1|2]");
+    eprintln!("  aion schema");
+    eprintln!("  aion mcp");
+    eprintln!("  aion view <file.aion> --lang=cpp23|rust|cuda|slang [--tier=1|2]");
+    eprintln!("  aion gpu-check <file.aion> [--mem-cap-mb=1536]");
     eprintln!("  aion verify <file.aion> [--esbmc-timeout-ms=N] [--no-fuzz] [--no-esbmc] [--no-shadow] [--json]");
     eprintln!("  aion build <file.aion> -o <exe> [--verify] [--opt=O2|O3] [--march=<cpu>] [--esbmc-timeout-ms=N]");
 }
