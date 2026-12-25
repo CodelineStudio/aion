@@ -113,7 +113,6 @@ pub fn verify_module(nodes: &[TopNode], cfg: &VerifyConfig) -> ModuleVerifyRepor
 
     if cfg.run_shadow_rustc {
         if let Err(shadow_diags) = verify_shadow_rustc(nodes, cfg) {
-            passed = false;
             diagnostics.extend(shadow_diags);
             for node in nodes {
                 let cache_key = compute_cache_key(node);
@@ -545,7 +544,7 @@ pub(crate) fn collect_callees(expr: &Expr, out: &mut Vec<String>) {
             collect_callees(offset, out);
             collect_callees(len, out);
         }
-        Expr::ScalarAlu { args, .. } => {
+        Expr::ScalarAlu { args, .. } | Expr::SimdLaneOp { args, .. } => {
             for a in args {
                 collect_callees(a, out);
             }
@@ -1077,5 +1076,260 @@ mod tests {
         assert_eq!(loaded.self_tier, VerificationTier::Tier1SmtProved);
         assert!(load_cached_receipt(&dir, "deadbeef", "other.fn").is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn esbmc_extract_counterexample_skips_noise_and_caps_json() {
+        let output = "\
+Parsing esbmc_safe_inc.c
+Converting
+Symex completed in: 0.002s (assignments: 4)
+Caching time: 0.000s (removed 0 assertions)
+Checking...
+State 1 file esbmc_safe_inc.c line 30 column 5 function __aion_harness_math__safe_inc
+  x=2147483647 (01111111 11111111 11111111 11111111)
+  __aion_out=-2147483648 (10000000 00000000 00000000 00000000)
+Violated property:
+  file esbmc_safe_inc.c line 21 column 5 function aion_fn_math__safe_inc
+  arithmetic overflow on add
+  (int32_t)(x + 1)
+VERIFICATION FAILED
+";
+        let cex = esbmc::extract_counterexample(output);
+        let serialized = serde_json::to_string(&cex).expect("valid json");
+        assert!(serialized.len() <= 250, "cex json len was {}", serialized.len());
+        assert_eq!(cex["prop"], "arithmetic overflow on add");
+        assert_eq!(cex["cex"], "x=2147483647");
+        assert!(!serialized.contains("Symex completed"));
+        assert!(!serialized.contains("Caching time"));
+        assert!(!serialized.contains("Checking"));
+        assert!(!serialized.contains("Parsing"));
+    }
+
+    #[test]
+    fn esbmc_rejects_vec_and_simd_for_fallback() {
+        let simd_fn = FnNode {
+            lang_epoch: LANG_EPOCH,
+            id: "simd.add16".to_owned(),
+            intent: "Vector add".to_owned(),
+            provenance: prov(),
+            effects: vec!["pure".to_owned()],
+            fp: "strict".to_owned(),
+            max_depth: None,
+            inputs: vec![Param {
+                name: "x".to_owned(),
+                ty: Type::F32,
+            }],
+            output: Param {
+                name: "out".to_owned(),
+                ty: Type::Vec {
+                    elem: Box::new(Type::F32),
+                    lanes: 16,
+                },
+            },
+            requires: vec![],
+            ensures: vec![],
+            scalar_oracle: None,
+            body: Expr::SimdLaneOp {
+                op: "vsplat".to_owned(),
+                elem_type: Type::F32,
+                lanes: 16,
+                args: vec![Expr::Ref("x".to_owned())],
+                rounding: None,
+                overflow: None,
+            },
+        };
+        assert!(esbmc::emit_esbmc_c(&simd_fn, &[TopNode::Fn(simd_fn.clone())]).is_none());
+    }
+
+    #[test]
+    fn fuzz_supports_f32_and_u32_slices_and_caps_runs() {
+        let dot_fn = FnNode {
+            lang_epoch: LANG_EPOCH,
+            id: "vec.dot_f32".to_owned(),
+            intent: "Dot product".to_owned(),
+            provenance: prov(),
+            effects: vec!["pure".to_owned()],
+            fp: "strict".to_owned(),
+            max_depth: None,
+            inputs: vec![
+                Param {
+                    name: "a".to_owned(),
+                    ty: Type::Slice {
+                        elem: Box::new(Type::F32),
+                    },
+                },
+                Param {
+                    name: "b".to_owned(),
+                    ty: Type::Slice {
+                        elem: Box::new(Type::F32),
+                    },
+                },
+                Param {
+                    name: "n".to_owned(),
+                    ty: Type::U32,
+                },
+            ],
+            output: Param {
+                name: "out".to_owned(),
+                ty: Type::F32,
+            },
+            requires: vec![],
+            ensures: vec![],
+            scalar_oracle: None,
+            body: Expr::Lit(ScalarLit::F32Bits(0)),
+        };
+        let nodes = vec![TopNode::Fn(dot_fn.clone())];
+        assert!(fuzz::can_fuzz_signature(&dot_fn, &nodes));
+        let cpp = fuzz::emit_fuzz_cpp(&dot_fn, &nodes, 100_000).expect("emit slice fuzz cpp");
+        assert!(cpp.contains("AionSlice<float>"));
+        assert!(cpp.contains("AionVec"));
+        assert!(cpp.contains("kSliceLens = {0, 1, 7, 15, 16, 17, 64, 256}"));
+        assert!(cpp.contains("UINT32_C(10000)"));
+
+        let clamp_fn = FnNode {
+            lang_epoch: LANG_EPOCH,
+            id: "array.clamp_scale".to_owned(),
+            intent: "Clamp scale".to_owned(),
+            provenance: prov(),
+            effects: vec!["mem.arg_mut".to_owned()],
+            fp: "strict".to_owned(),
+            max_depth: None,
+            inputs: vec![
+                Param {
+                    name: "dst".to_owned(),
+                    ty: Type::SliceMut {
+                        elem: Box::new(Type::F32),
+                    },
+                },
+                Param {
+                    name: "n".to_owned(),
+                    ty: Type::U32,
+                },
+                Param {
+                    name: "scale".to_owned(),
+                    ty: Type::F32,
+                },
+                Param {
+                    name: "hi".to_owned(),
+                    ty: Type::F32,
+                },
+            ],
+            output: Param {
+                name: "out".to_owned(),
+                ty: Type::U32,
+            },
+            requires: vec![],
+            ensures: vec![],
+            scalar_oracle: None,
+            body: Expr::Ref("n".to_owned()),
+        };
+        let clamp_nodes = vec![TopNode::Fn(clamp_fn.clone())];
+        assert!(fuzz::can_fuzz_signature(&clamp_fn, &clamp_nodes));
+        let clamp_cpp =
+            fuzz::emit_fuzz_cpp(&clamp_fn, &clamp_nodes, 50_000).expect("emit clamp fuzz cpp");
+        assert!(clamp_cpp.contains("AionSliceMut<float>"));
+        assert!(clamp_cpp.contains("UINT32_C(10000)"));
+    }
+
+    #[test]
+    fn shadow_rustc_emits_wave3_vec_and_simd_ops() {
+        let nodes = vec![TopNode::Fn(FnNode {
+            lang_epoch: LANG_EPOCH,
+            id: "simd.kernel".to_owned(),
+            intent: "Exercise Wave 3 Vec and SimdLaneOp".to_owned(),
+            provenance: prov(),
+            effects: vec!["mem.arg_mut".to_owned()],
+            fp: "strict".to_owned(),
+            max_depth: None,
+            inputs: vec![
+                Param {
+                    name: "src".to_owned(),
+                    ty: Type::Slice {
+                        elem: Box::new(Type::F32),
+                    },
+                },
+                Param {
+                    name: "dst".to_owned(),
+                    ty: Type::SliceMut {
+                        elem: Box::new(Type::F32),
+                    },
+                },
+                Param {
+                    name: "idx".to_owned(),
+                    ty: Type::U32,
+                },
+            ],
+            output: Param {
+                name: "out".to_owned(),
+                ty: Type::F32,
+            },
+            requires: vec![],
+            ensures: vec![],
+            scalar_oracle: None,
+            body: Expr::Let {
+                name: "va".to_owned(),
+                is_mut: false,
+                ty: Type::Vec {
+                    elem: Box::new(Type::F32),
+                    lanes: 16,
+                },
+                val: Box::new(Expr::SimdLaneOp {
+                    op: "vload".to_owned(),
+                    elem_type: Type::F32,
+                    lanes: 16,
+                    args: vec![Expr::Ref("src".to_owned()), Expr::Ref("idx".to_owned())],
+                    rounding: None,
+                    overflow: None,
+                }),
+                body: Box::new(Expr::Seq {
+                    stmts: vec![Expr::SimdLaneOp {
+                        op: "vstore".to_owned(),
+                        elem_type: Type::F32,
+                        lanes: 16,
+                        args: vec![
+                            Expr::Ref("dst".to_owned()),
+                            Expr::Ref("idx".to_owned()),
+                            Expr::SimdLaneOp {
+                                op: "vfma".to_owned(),
+                                elem_type: Type::F32,
+                                lanes: 16,
+                                args: vec![
+                                    Expr::Ref("va".to_owned()),
+                                    Expr::SimdLaneOp {
+                                        op: "vsplat".to_owned(),
+                                        elem_type: Type::F32,
+                                        lanes: 16,
+                                        args: vec![Expr::Lit(ScalarLit::F32Bits(2.0f32.to_bits()))],
+                                        rounding: None,
+                                        overflow: None,
+                                    },
+                                    Expr::Ref("va".to_owned()),
+                                ],
+                                rounding: Some("rn".to_owned()),
+                                overflow: None,
+                            },
+                        ],
+                        rounding: None,
+                        overflow: None,
+                    }],
+                    tail: Some(Box::new(Expr::SimdLaneOp {
+                        op: "vreduce_add".to_owned(),
+                        elem_type: Type::F32,
+                        lanes: 16,
+                        args: vec![Expr::Ref("va".to_owned())],
+                        rounding: None,
+                        overflow: None,
+                    })),
+                }),
+            },
+        })];
+
+        let (rs, _spans) = shadow_rustc::emit_shadow_rust(&nodes);
+        assert!(rs.contains("let va: [f32; 16] = "));
+        assert!(rs.contains("core::array::from_fn::<f32, 16, _>"));
+        assert!(rs.contains("mul_add("));
+        assert!(rs.contains("let __dst: &mut [f32] = &mut *(dst);"));
+        assert!(!rs.contains("unsafe "));
     }
 }

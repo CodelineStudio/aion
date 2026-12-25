@@ -140,6 +140,7 @@ pub enum Type {
     Array { elem: Box<Type>, len: u32 },
     Slice { elem: Box<Type> },
     SliceMut { elem: Box<Type> },
+    Vec { elem: Box<Type>, lanes: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -234,6 +235,14 @@ pub enum Expr {
         args: Vec<Expr>,
         overflow: Option<String>,
         rounding: Option<String>,
+    },
+    SimdLaneOp {
+        op: String,
+        elem_type: Type,
+        lanes: u32,
+        args: Vec<Expr>,
+        rounding: Option<String>,
+        overflow: Option<String>,
     },
     If {
         cond: Box<Expr>,
@@ -910,6 +919,170 @@ fn t.bad(n:u32)->rc:i32{
     set k=alu::sub<u32>(k,u32(1))[overflow=trap];
   }
   return i32(0);
+}
+";
+        let nodes = parse_aion_module(src).expect("parses");
+        assert_eq!(
+            verify_effect_lattice(&nodes).unwrap_err().error_code,
+            "EFFECT_VIOLATION"
+        );
+    }
+
+    #[test]
+    fn wave3_vec_and_simd_round_trip() {
+        let src = "\
+@epoch(1)
+@intent(\"SIMD dot and store kernel\")
+@provenance(human,1,aion.test)
+@effects(mem.arg_mut)
+@fp(strict)
+fn simd.demo(a:Slice<f32>,b:Slice<f32>,dst:SliceMut<f32>,idx:u32)->out:f32{
+  let va:Vec<f32,16>=simd::vload<f32,16>(a,idx);
+  let vb:Vec<f32,16>=simd::vload<f32,16>(b,idx);
+  let zero:Vec<f32,16>=simd::vsplat<f32,16>(f32(0.0));
+  let acc:Vec<f32,16>=simd::vfma<f32,16>(va,vb,zero)[rounding=rn];
+  let sum:Vec<f32,16>=simd::vadd<f32,16>(acc,va)[rounding=rn,overflow=trap];
+  simd::vstore<f32,16>(dst,idx,sum);
+  return simd::vreduce_add<f32,16>(acc);
+}
+";
+        let nodes = parse_aion_module(src).expect("wave3 simd module parses");
+        assert_eq!(nodes.len(), 1);
+        let formatted = format_aion_module(&nodes);
+        assert_eq!(formatted, src);
+        let reparsed = parse_aion_module(&formatted).expect("reparses");
+        assert_eq!(reparsed, nodes);
+        assert!(!formatted.contains('\t'));
+        assert!(!formatted.contains('\r'));
+    }
+
+    #[test]
+    fn wave3_vec_rejects_invalid_lanes_ops_and_vstore_mut() {
+        let make = |sig_and_body: &str, eff: &str| {
+            format!(
+                "@epoch(1)\n@intent(\"t\")\n@provenance(human,1,t)\n@effects({eff})\n@fp(strict)\nfn t.f{sig_and_body}\n"
+            )
+        };
+
+        // Invalid lane counts.
+        for bad_lane in [0, 3, 5, 12, 128] {
+            let src = make(
+                &format!("(v:Vec<f32,{bad_lane}>)->o:Vec<f32,{bad_lane}>{{\n  return v;\n}}"),
+                "pure",
+            );
+            assert_eq!(
+                parse_aion_module(&src).unwrap_err().error_code,
+                "INVALID_VEC_LANES",
+                "expected rejection for lanes={bad_lane}"
+            );
+        }
+
+        // Non-scalar Vec element type.
+        let non_scalar = make("(v:Vec<Array<f32,4>,4>)->o:u32{\n  return u32(0);\n}", "pure");
+        assert_eq!(
+            parse_aion_module(&non_scalar).unwrap_err().error_code,
+            "INVALID_VEC_ELEM"
+        );
+
+        // Invalid simd op lane count.
+        let bad_simd_lanes = make(
+            "(x:f32)->o:Vec<f32,3>{\n  return simd::vsplat<f32,3>(x);\n}",
+            "pure",
+        );
+        assert_eq!(
+            parse_aion_module(&bad_simd_lanes).unwrap_err().error_code,
+            "INVALID_VEC_LANES"
+        );
+
+        // Unknown op name.
+        let unknown_op = make(
+            "(x:f32)->o:Vec<f32,4>{\n  return simd::vfoo<f32,4>(x);\n}",
+            "pure",
+        );
+        assert_eq!(
+            parse_aion_module(&unknown_op).unwrap_err().error_code,
+            "UNKNOWN_SIMD_OP"
+        );
+
+        // Wrong arity.
+        let bad_arity = make(
+            "(a:Vec<f32,4>,b:Vec<f32,4>)->o:Vec<f32,4>{\n  return simd::vfma<f32,4>(a,b);\n}",
+            "pure",
+        );
+        assert_eq!(
+            parse_aion_module(&bad_arity).unwrap_err().error_code,
+            "SIMD_ARITY_MISMATCH"
+        );
+
+        // vstore into param without mem.arg_mut.
+        let bad_vstore = make(
+            "(dst:SliceMut<f32>,v:Vec<f32,16>)->o:unit{\n  simd::vstore<f32,16>(dst,u32(0),v);\n}",
+            "pure",
+        );
+        assert_eq!(
+            parse_aion_module(&bad_vstore).unwrap_err().error_code,
+            "MEM_ARG_MUT_MISSING"
+        );
+
+        // vstore into param-derived slice without mem.arg_mut.
+        let bad_vstore_derived = make(
+            "(dst:SliceMut<f32>,v:Vec<f32,16>)->o:unit{\n  let sub:SliceMut<f32>=slice(dst,u32(0),u32(16),mut=true):f32;\n  simd::vstore<f32,16>(sub,u32(0),v);\n}",
+            "pure",
+        );
+        assert_eq!(
+            parse_aion_module(&bad_vstore_derived).unwrap_err().error_code,
+            "MEM_ARG_MUT_MISSING"
+        );
+    }
+
+    #[test]
+    fn wave3_simd_b2_obj_tag_and_body_hash() {
+        let src_rn = "\
+@epoch(1)
+@intent(\"SIMD B2-obj and hash test\")
+@provenance(human,1,t)
+@effects(pure)
+@fp(strict)
+fn t.vfma(a:Vec<f32,16>,b:Vec<f32,16>,c:Vec<f32,16>)->out:Vec<f32,16>{
+  return simd::vfma<f32,16>(a,b,c)[rounding=rn];
+}
+";
+        let src_rz = src_rn.replace("[rounding=rn]", "[rounding=rz]");
+        let nodes_rn = parse_aion_module(src_rn).expect("rn parses");
+        let nodes_rz = parse_aion_module(&src_rz).expect("rz parses");
+
+        let b2 = encode_b2_obj(&nodes_rn[0]);
+        let ret_val = &b2["b"]["v"];
+        assert_eq!(ret_val["k"], "Sv");
+        assert_eq!(ret_val["op"], "vfma");
+        assert_eq!(ret_val["t"], "f32");
+        assert_eq!(ret_val["l"], 16);
+        assert_eq!(ret_val["rn"], "rn");
+
+        let h_rn = compute_node_hashes(&nodes_rn[0]);
+        let h_rz = compute_node_hashes(&nodes_rz[0]);
+        assert_eq!(h_rn.contract_hash, h_rz.contract_hash);
+        assert_eq!(h_rn.oracle_hash, h_rz.oracle_hash);
+        assert_ne!(h_rn.body_hash, h_rz.body_hash);
+        assert_eq!(h_rn.policy_hash, h_rz.policy_hash);
+    }
+
+    #[test]
+    fn wave3_simd_effect_lattice_walks_args() {
+        let src = "\
+@epoch(1)
+@intent(\"FFI helper\")
+@provenance(architect,1,t)
+@effects(ffi.external)
+extern \"AionAbiV1\" lib(aion_std_io,\"^1.0.0\") sym(\"aion_ping\") trampoline(noexcept_catch_status) fn io.ping(x:i32)->rc:i32;
+
+@epoch(1)
+@intent(\"Pure caller hiding ffi call inside simd::vsplat\")
+@provenance(human,1,t)
+@effects(pure)
+@fp(strict)
+fn t.bad()->out:Vec<i32,4>{
+  return simd::vsplat<i32,4>(io.ping(i32(0)));
 }
 ";
         let nodes = parse_aion_module(src).expect("parses");
