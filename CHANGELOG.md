@@ -5,6 +5,12 @@ This project adheres to [Semantic Versioning](https://semver.org/) under the AIO
 
 ## [Unreleased]
 
+### Wave 15 — Rust Auto-Copy Lowering, `aion minimodel-compile` & Honest `std::memmove` Revert (`3f4b6bb`)
+- **Honest `fast_copy_bytes` Revert & `std::memset(offset==1)` (`crates/aion-codegen-cpu/src/cpp.rs`, `f31b823`..`3f4b6bb`, `#107`):** Reverted the inline `fast_copy_bytes` branch tree back to `std::memmove` (`+8.7%..+31.4%` faster) while retaining automatic `std::memset` when self-slice `offset == 1`: `repetitive_log` **`4,876.9 MB/s`**, `json_text` **`2,544.3 MB/s`**, `mixed_telemetry` **`2,993.8 MB/s`**, and `incompressible` **`48,789.9 MB/s`** (**`83.2%`** of `liblz4`).
+- **Safe Rust Auto-Copy Lowering (`crates/aion-codegen-cpu/src/rust_emit.rs`, `6d36c8d`, `#108`):** Mirrored auto byte-copy loop lowering in zero-`unsafe` Rust 2024 using `copy_from_slice`, `copy_within`, and `.fill()` (`offset == 1` RLE) with forward fallback.
+- **`aion minimodel-compile` (`crates/aion-mcp/src/main.rs`, `c6be86c`, `#109`):** Wired `aion minimodel-compile <input.mlir> [--out=<model.vmfb>] [--backend=llvm-cpu]` via `IREE 3.15.0` (**`402.5 ms`** → **`9,037 B`** VMFB + `blake3`).
+- **Docs, Pipeline & Verification (`c6be86c`, `3f4b6bb`, `#110`):** Synced Wave 14 docs and committed `tools/pipeline/phase_b_wave15_workflow.py`; **`101 / 101` tests PASS**, zero warnings.
+
 ### Wave 14 — Auto Byte-Copy, Zero-SIMD Scalar LZ4 Breakthrough, `aion run`/`upgrade` & `--effect` (`060adb9`)
 - **Pure Zero-SIMD Scalar LZ4 (`examples/lz4_scalar_clean.aion`, `#102`, `#103`, `#105`):** Auto byte-copy `std::memmove` lowering and guarded loop bounds enabled pure zero-SIMD scalar `lz4_scalar_clean.aion` to beat hand-written SIMD across all 4 realistic 64 KiB payloads: `repetitive_log` **`4,927.6 MB/s`**, `json_text` **`2,709.5 MB/s`**, `mixed_telemetry` **`3,021.0 MB/s`**, and `incompressible` **`48,217.1 MB/s`** (**`79.1%`** of `liblz4`).
 - **CLI, Effects & C++ IO Bridge (`#101`, `#104`):** Wired `aion run --trace`, `aion upgrade`, repeatable `--effect` flags on `import-header`, and `crates/aion-runtime/c/aion_cpp_io.hpp`.
