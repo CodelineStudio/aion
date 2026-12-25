@@ -14,7 +14,7 @@
 | :--- | :---: | :--- | :--- | :--- | :--- |
 | `T07` | 7 | `docs/research/01_token_density_and_llguidance.md` | research | minor | spec:green |
 | `T08` | 8 | `docs/research/02_esbmc_compositional_benchmarks.md` | research | minor | spec:green |
-| `T09` | 9 | `docs/brainstorms/01_silicon_variants_and_residency.md` | brainstorm | minor | pending |
+| `T09` | 9 | `docs/brainstorms/01_silicon_variants_and_residency.md` | brainstorm | minor | spec:green |
 | `T10` | 10 | `docs/rfcs/RFC-001_canonical_ast_and_containers.md` | rfc | major | pending |
 | `T11` | 11 | `docs/rfcs/RFC-002_memory_model_and_shadow_borrow.md` | rfc | major | pending |
 | `T12` | 12 | `docs/rfcs/RFC-003_verification_calculus_and_effects.md` | rfc | major | pending |
