@@ -1,7 +1,7 @@
-# AION Benchmarks — v1.0 Preview (Waves 1–16)
+# AION Benchmarks — v1.0 Preview (Waves 1–17)
 
-**Scope:** Honest empirical snapshot through Wave 16 (`HEAD` `6f850fc`, **`102/102` tests PASS**, zero warnings).
-**Sources:** `docs/ROADMAP.md`, `CHANGELOG.md`, and `tools/benchmarks/*.py` (live Wave 4–16 runs; no extrapolated figures).
+**Scope:** Honest empirical snapshot through Wave 17 (`HEAD` `a37ca3f`, **`108/108` tests PASS**, zero warnings).
+**Sources:** `docs/ROADMAP.md`, `CHANGELOG.md`, and `tools/benchmarks/*.py` (live Wave 4–17 runs; no extrapolated figures).
 **License:** `Apache-2.0 WITH LLVM-exception` | **Status:** Pre-`v1.0.0` preview (`v0.1`, `v0.2`, and `v0.4` GPU/JIT/CPU gates green).
 
 ---
@@ -26,8 +26,10 @@
 
 | Workload / Primitive | Wave | Measured Result | Notes |
 | :--- | :--- | :--- | :--- |
+| Strict elementwise `f32` auto-SIMD (`saxpy`) | 17 | **`121.8 GB/s`** (**`max_err=0.0`**) | Dominating bounds hoist + `#pragma clang loop vectorize(enable)` (`9dacda7`) |
 | Auto Tier-1 `@fp(reassociative)` `f32` dot | 16 | **`20.91×`** (**`3,865.4 → 184.9 ns`**) | `abs_err 7.63e-05`; preserves scalar order on `@fp(strict)` / Tier-2 (`94e0643`) |
 | `vec.dot_f32_avx512` (`AVX-512` dot) | 4 | **`180.0 ns`** vs C++23 **`194.4 ns`** | Proved loop-index `AVX-512` codegen |
+| `archive_roundtrip_app` (Zstd+CRC32C+C++ IO) | 17 | **`0xde6fdadb` / `0x6c922d1e` / `0xe3069283`** | `ROADMAP.md`, `CHANGELOG.md`, RFC3720 `"123456789"` bit-exact (`f915771`) |
 | `file_checksum_app` (multi-file CRC32C) | 16 | **`0xa4bc7b44`**, warm **`2.767 ms`** | `.aim`/`.ain` + inherited C++23 `aion_cpp_io.hpp`, bit-exact vs Python (`6f850fc`) |
 | `crc32c_codec.aion` (framed CRC32C) | 5 | **`1M`** diff fuzz runs, **`4/4`** receipts | `ASan`/`UBSan` slice harness |
 | `lz4_scalar_clean.aion` — `repetitive_log` (`64 KiB`) | 15 | **`4,876.9 MB/s`** | Honest revert to `std::memmove` + `std::memset(offset==1)` (`3f4b6bb`, `+8.7%..+31.4%` vs branch tree) |
@@ -57,7 +59,7 @@
 | Cross-ISA ARM64 parity (`qemu-aarch64`) | `v0.4` (`T04`) | 9 | **`0-ULP`** bit-exact | Enforced `-ffp-contract=off` |
 | `mix.rs` loader hardening | `v0.1` (`T01`) | 5 / 8 | **PASS** | `O_NOFOLLOW`, `deny_unknown_fields`, traversal/symlink rejection |
 | `AoSoA8↔AoSoA16` live hot-swap | `v0.5` (`T05`) | 10 | **PASS** (zero-`unsafe` Rust) | `AoSoAState` migration + `EpochSwapController` |
-| Full workspace test suite | Waves 1–16 | 16 | **`102 / 102`** PASS | Zero compiler warnings (`6f850fc`, incl. auto `@fp(reassociative)` dot, multi-file checksum app, live `aion mcp`) |
+| Full workspace test suite | Waves 1–17 | 17 | **`108 / 108`** PASS | Zero compiler warnings (`a37ca3f`, incl. strict elementwise auto-SIMD, `aion route`, archive app) |
 
 *Seeded bug categories (`seeded_bug_audit.py`):* `whitespace_bom_crlf`, `duplicate_and_naming`, `ast_depth_and_limits`, `effect_lattice_escapes`, `b2_schema_and_contract_tamper`, `mix_manifest_security`, `loop_safety_caps`, `live_esbmc_overflow`.
 
@@ -65,6 +67,7 @@
 
 | Area | Wave | Measured Result | Notes |
 | :--- | :--- | :--- | :--- |
+| `aion route` Roofline CPU/GPU router CLI | 17 | **PASS** (deterministic) | `roofline.rs` AI + residency (`host`/`vram`/`cold`) + saturation fallback (`43ea797`) |
 | `aion mcp` live JSON-RPC 2.0 round-trip | 16 | **`8` tools** PASS | `tools/benchmarks/llguidance_bpe_bench.py` (`5b72f4a`) |
 | `llguidance 1.11.0` synthetic subword | 16 | **`153` vs `269` tokens**, **`4.119 µs/token`** | `synthetic-json-subword` vocab (see Caveats) |
 | `aion schema --llg` generation | 7 | **`1.298 ms`** | Native `anyOf` JSON Schema for `llguidance 1.11.0` |
@@ -100,6 +103,9 @@ python3 tools/benchmarks/silicon_matrix_check.py --aion-bin "$AION_BIN"
 
 # Live aion mcp JSON-RPC 2.0 (8 tools) + synthetic subword llguidance 1.11.0 bench
 python3 tools/benchmarks/llguidance_bpe_bench.py --aion-bin "$AION_BIN"
+
+# Real Zstd + AION CRC32C capsule + inherited C++23 IO round-trip check
+python3 tools/benchmarks/archive_roundtrip_app_check.py --aion-bin "$AION_BIN"
 
 # Multi-file AION CRC32C capsule + inherited C++23 IO check
 python3 tools/benchmarks/file_checksum_app_check.py --aion-bin "$AION_BIN"
