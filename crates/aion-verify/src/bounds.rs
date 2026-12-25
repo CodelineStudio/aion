@@ -19,9 +19,12 @@ struct BoundEnv {
     var_types: BTreeMap<String, Type>,
     le_edges: Vec<(IntTerm, IntTerm)>,
     lt_edges: Vec<(IntTerm, IntTerm)>,
+    sum_le_bounds: Vec<(IntTerm, IntTerm, IntTerm)>, // (base, len, cap) => base + len <= cap
     div_u_defs: BTreeMap<String, (IntTerm, u64, u32, u32)>, // (n_term, divisor, res_bits, n_bits)
     lt_div_bounds: Vec<(String, IntTerm, u64, u32)>,        // (var, n_term, divisor, n_bits)
     mul_k_defs: BTreeMap<String, (String, u64, u32)>,       // (idx_var, factor, res_bits)
+    add_defs: BTreeMap<String, (IntTerm, IntTerm, u32)>,    // (lhs, rhs, res_bits) non-wrapping
+    sub_defs: BTreeMap<String, (IntTerm, IntTerm, u32)>,    // (cap, base, res_bits) non-wrapping
     const_defs: BTreeMap<String, u64>,
     aliases: BTreeMap<String, String>,
     slice_aliases: BTreeMap<String, String>,
@@ -35,9 +38,12 @@ impl BoundEnv {
             var_types: BTreeMap::new(),
             le_edges: Vec::new(),
             lt_edges: Vec::new(),
+            sum_le_bounds: Vec::new(),
             div_u_defs: BTreeMap::new(),
             lt_div_bounds: Vec::new(),
             mul_k_defs: BTreeMap::new(),
+            add_defs: BTreeMap::new(),
+            sub_defs: BTreeMap::new(),
             const_defs: BTreeMap::new(),
             aliases: BTreeMap::new(),
             slice_aliases: BTreeMap::new(),
@@ -71,11 +77,20 @@ impl BoundEnv {
             .retain(|(a, b)| !term_mentions_var(a, name) && !term_mentions_var(b, name));
         self.lt_edges
             .retain(|(a, b)| !term_mentions_var(a, name) && !term_mentions_var(b, name));
+        self.sum_le_bounds.retain(|(b, l, c)| {
+            !term_mentions_var(b, name)
+                && !term_mentions_var(l, name)
+                && !term_mentions_var(c, name)
+        });
         self.div_u_defs
             .retain(|k, (n, _, _, _)| k != name && !term_mentions_var(n, name));
         self.lt_div_bounds
             .retain(|(v, n, _, _)| v != name && !term_mentions_var(n, name));
         self.mul_k_defs.retain(|k, (v, _, _)| k != name && v != name);
+        self.add_defs
+            .retain(|k, (a, b, _)| k != name && !term_mentions_var(a, name) && !term_mentions_var(b, name));
+        self.sub_defs
+            .retain(|k, (c, b, _)| k != name && !term_mentions_var(c, name) && !term_mentions_var(b, name));
         self.const_defs.remove(name);
         self.aliases.retain(|k, v| k != name && v != name);
         self.slice_vars.remove(name);
@@ -166,6 +181,66 @@ impl BoundEnv {
         }
     }
 
+    fn record_le_fact(&mut self, lhs: &Expr, rhs: &Expr) {
+        if let (Some(a), Some(b)) = (self.resolve_var_term(lhs), self.resolve_var_term(rhs)) {
+            self.le_edges.push((a.clone(), b));
+            if let Expr::Ref(rhs_name) = self.strip_widening_u_cast(rhs) {
+                let canon = self.resolve_alias(rhs_name);
+                if let Some((cap, base, _)) = self.sub_defs.get(&canon) {
+                    self.sum_le_bounds.push((base.clone(), a.clone(), cap.clone()));
+                }
+            }
+        }
+        // `len <= cap - op` (with non-wrapping `sub`) implies `op + len <= cap`.
+        if let Some(len_term) = self.resolve_var_term(lhs) {
+            let rhs_unwrapped = self.strip_widening_u_cast(rhs);
+            if let Some((cap, base, _)) = match_sub_terms(self, rhs_unwrapped) {
+                self.sum_le_bounds.push((base, len_term, cap));
+            }
+        }
+        // `op + len <= cap` (with non-wrapping `add`) implies `op + len <= cap`.
+        if let Some(cap_term) = self.resolve_var_term(rhs) {
+            let lhs_unwrapped = self.strip_widening_u_cast(lhs);
+            if let Some((a, b, _)) = match_add_terms(self, lhs_unwrapped) {
+                self.sum_le_bounds.push((a, b, cap_term));
+            }
+        }
+    }
+
+    fn record_lt_fact(&mut self, lhs: &Expr, rhs: &Expr) {
+        if let (Some(a), Some(b)) = (self.resolve_var_term(lhs), self.resolve_var_term(rhs)) {
+            self.lt_edges.push((a.clone(), b));
+            if let Expr::Ref(rhs_name) = self.strip_widening_u_cast(rhs) {
+                let canon = self.resolve_alias(rhs_name);
+                if let Some((cap, base, _)) = self.sub_defs.get(&canon) {
+                    self.sum_le_bounds.push((base.clone(), a, cap.clone()));
+                }
+            }
+        }
+        if let Some(IntTerm::Var(i_var)) = self.resolve_var_term(lhs) {
+            let rhs_unwrapped = self.strip_widening_u_cast(rhs);
+            if let Some(div_bits) = self.expr_unsigned_bits(rhs_unwrapped) {
+                if let Some((n_term, d, n_bits)) = match_div_u_expr(self, rhs_unwrapped, div_bits) {
+                    self.lt_div_bounds.push((i_var, n_term, d, n_bits));
+                }
+            }
+        }
+        // `len < cap - op` implies `op + len < cap`, hence `op + len <= cap`.
+        if let Some(len_term) = self.resolve_var_term(lhs) {
+            let rhs_unwrapped = self.strip_widening_u_cast(rhs);
+            if let Some((cap, base, _)) = match_sub_terms(self, rhs_unwrapped) {
+                self.sum_le_bounds.push((base, len_term, cap));
+            }
+        }
+        // `op + len < cap` implies `op + len <= cap`.
+        if let Some(cap_term) = self.resolve_var_term(rhs) {
+            let lhs_unwrapped = self.strip_widening_u_cast(lhs);
+            if let Some((a, b, _)) = match_add_terms(self, lhs_unwrapped) {
+                self.sum_le_bounds.push((a, b, cap_term));
+            }
+        }
+    }
+
     fn add_condition_facts(&mut self, expr: &Expr) {
         let Expr::ScalarAlu { op, ty, args, .. } = expr else {
             return;
@@ -179,48 +254,20 @@ impl BoundEnv {
                 self.add_condition_facts(&args[1]);
             }
             "le_u" if args.len() == 2 => {
-                if let (Some(a), Some(b)) =
-                    (self.resolve_var_term(&args[0]), self.resolve_var_term(&args[1]))
-                {
-                    self.le_edges.push((a, b));
-                }
+                self.record_le_fact(&args[0], &args[1]);
             }
             "lt_u" if args.len() == 2 => {
-                if let (Some(a), Some(b)) =
-                    (self.resolve_var_term(&args[0]), self.resolve_var_term(&args[1]))
-                {
-                    self.lt_edges.push((a, b));
-                }
-                if let Some(IntTerm::Var(i_var)) = self.resolve_var_term(&args[0]) {
-                    let rhs = self.strip_widening_u_cast(&args[1]);
-                    if let Some(div_bits) = self.expr_unsigned_bits(rhs) {
-                        if let Some((n_term, d, n_bits)) = match_div_u_expr(self, rhs, div_bits) {
-                            self.lt_div_bounds.push((i_var, n_term, d, n_bits));
-                        }
-                    }
-                }
+                self.record_lt_fact(&args[0], &args[1]);
             }
             "ge_u" if args.len() == 2 => {
-                if let (Some(a), Some(b)) =
-                    (self.resolve_var_term(&args[0]), self.resolve_var_term(&args[1]))
-                {
-                    self.le_edges.push((b, a));
-                }
+                self.record_le_fact(&args[1], &args[0]);
             }
             "gt_u" if args.len() == 2 => {
-                if let (Some(a), Some(b)) =
-                    (self.resolve_var_term(&args[0]), self.resolve_var_term(&args[1]))
-                {
-                    self.lt_edges.push((b, a));
-                }
+                self.record_lt_fact(&args[1], &args[0]);
             }
             "eq" if args.len() == 2 => {
-                if let (Some(a), Some(b)) =
-                    (self.resolve_var_term(&args[0]), self.resolve_var_term(&args[1]))
-                {
-                    self.le_edges.push((a.clone(), b.clone()));
-                    self.le_edges.push((b, a));
-                }
+                self.record_le_fact(&args[0], &args[1]);
+                self.record_le_fact(&args[1], &args[0]);
             }
             _ => {}
         }
@@ -242,32 +289,16 @@ impl BoundEnv {
                 self.add_negated_condition_facts(&args[1]);
             }
             "lt_u" if args.len() == 2 => {
-                if let (Some(a), Some(b)) =
-                    (self.resolve_var_term(&args[0]), self.resolve_var_term(&args[1]))
-                {
-                    self.le_edges.push((b, a));
-                }
+                self.record_le_fact(&args[1], &args[0]);
             }
             "le_u" if args.len() == 2 => {
-                if let (Some(a), Some(b)) =
-                    (self.resolve_var_term(&args[0]), self.resolve_var_term(&args[1]))
-                {
-                    self.lt_edges.push((b, a));
-                }
+                self.record_lt_fact(&args[1], &args[0]);
             }
             "gt_u" if args.len() == 2 => {
-                if let (Some(a), Some(b)) =
-                    (self.resolve_var_term(&args[0]), self.resolve_var_term(&args[1]))
-                {
-                    self.le_edges.push((a, b));
-                }
+                self.record_le_fact(&args[0], &args[1]);
             }
             "ge_u" if args.len() == 2 => {
-                if let (Some(a), Some(b)) =
-                    (self.resolve_var_term(&args[0]), self.resolve_var_term(&args[1]))
-                {
-                    self.lt_edges.push((a, b));
-                }
+                self.record_lt_fact(&args[0], &args[1]);
             }
             _ => {}
         }
@@ -414,6 +445,39 @@ impl BoundEnv {
         false
     }
 
+    fn prove_sum_in_bounds(
+        &self,
+        a: &IntTerm,
+        b: &IntTerm,
+        span: u64,
+        len_term: &IntTerm,
+    ) -> bool {
+        if span == 0 {
+            return true;
+        }
+        for (base, bound_len, cap) in &self.sum_le_bounds {
+            if !self.can_prove_le(cap, len_term) {
+                continue;
+            }
+            for (x, y) in [(a, b), (b, a)] {
+                if !self.can_prove_le(x, base) {
+                    continue;
+                }
+                if span == 1 && self.can_prove_lt(y, bound_len) {
+                    return true;
+                }
+                if let IntTerm::Const(k) = y {
+                    if let Some(total) = k.checked_add(span) {
+                        if self.can_prove_le(&IntTerm::Const(total), bound_len) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
     fn prove_range_in_bounds(&self, slice_name: &str, idx_expr: &Expr, span: u64) -> bool {
         if span == 0 {
             return true;
@@ -431,7 +495,7 @@ impl BoundEnv {
             return self.can_prove_le(&IntTerm::Const(end), &len_term);
         }
 
-        // 2. Variable index `v` (direct scalar bound or `v = i * m` with `i < div_u(n, d)`).
+        // 2. Variable index `v` (direct scalar bound, `v = i * m`, or `v = base + idx`).
         if let Expr::Ref(name) = unwrapped {
             let canon = self.resolve_alias(name);
             if let Some(&k) = self.const_defs.get(&canon) {
@@ -450,6 +514,21 @@ impl BoundEnv {
                     return true;
                 }
             }
+            if let Some((a, b, _add_bits)) = self.add_defs.get(&canon) {
+                if self.prove_sum_in_bounds(a, b, span, &len_term) {
+                    return true;
+                }
+            }
+            if self.var_types.get(&canon).and_then(unsigned_bits).is_some()
+                && self.prove_sum_in_bounds(
+                    &IntTerm::Var(canon),
+                    &IntTerm::Const(0),
+                    span,
+                    &len_term,
+                )
+            {
+                return true;
+            }
             return false;
         }
 
@@ -462,7 +541,7 @@ impl BoundEnv {
             }
         }
 
-        // 4. Inline non-wrapping `alu::add(base, const_off)`.
+        // 4. Inline non-wrapping `alu::add(base, const_off)` or `alu::add(base, idx)`.
         if let Expr::ScalarAlu {
             op,
             ty,
@@ -474,16 +553,25 @@ impl BoundEnv {
             if op == "add"
                 && args.len() == 2
                 && unsigned_bits(ty).is_some()
-                && overflow.as_deref() != Some("wrap")
+                && matches!(overflow.as_deref(), None | Some("trap"))
             {
                 if let Some(off) = as_unsigned_lit(&args[1]) {
                     if let Some(total) = off.checked_add(span) {
-                        return self.prove_range_in_bounds(slice_name, &args[0], total);
+                        if self.prove_range_in_bounds(slice_name, &args[0], total) {
+                            return true;
+                        }
                     }
                 }
                 if let Some(off) = as_unsigned_lit(&args[0]) {
                     if let Some(total) = off.checked_add(span) {
-                        return self.prove_range_in_bounds(slice_name, &args[1], total);
+                        if self.prove_range_in_bounds(slice_name, &args[1], total) {
+                            return true;
+                        }
+                    }
+                }
+                if let Some((a, b, _add_bits)) = match_add_terms(self, unwrapped) {
+                    if self.prove_sum_in_bounds(&a, &b, span, &len_term) {
+                        return true;
                     }
                 }
             }
@@ -553,6 +641,56 @@ fn match_div_u_expr(env: &BoundEnv, expr: &Expr, res_bits: u32) -> Option<(IntTe
     }
     let n_term = env.resolve_var_term(&args[0])?;
     Some((n_term, d, n_bits))
+}
+
+fn match_add_terms(env: &BoundEnv, expr: &Expr) -> Option<(IntTerm, IntTerm, u32)> {
+    let Expr::ScalarAlu {
+        op,
+        ty,
+        args,
+        overflow,
+        ..
+    } = expr
+    else {
+        return None;
+    };
+    if op != "add" || args.len() != 2 || !matches!(overflow.as_deref(), None | Some("trap")) {
+        return None;
+    }
+    let op_bits = unsigned_bits(ty)?;
+    let b0 = env.expr_unsigned_bits(&args[0])?;
+    let b1 = env.expr_unsigned_bits(&args[1])?;
+    if b0 > op_bits || b1 > op_bits {
+        return None;
+    }
+    let t0 = env.resolve_var_term(&args[0])?;
+    let t1 = env.resolve_var_term(&args[1])?;
+    Some((t0, t1, op_bits))
+}
+
+fn match_sub_terms(env: &BoundEnv, expr: &Expr) -> Option<(IntTerm, IntTerm, u32)> {
+    let Expr::ScalarAlu {
+        op,
+        ty,
+        args,
+        overflow,
+        ..
+    } = expr
+    else {
+        return None;
+    };
+    if op != "sub" || args.len() != 2 || !matches!(overflow.as_deref(), None | Some("trap")) {
+        return None;
+    }
+    let op_bits = unsigned_bits(ty)?;
+    let b0 = env.expr_unsigned_bits(&args[0])?;
+    let b1 = env.expr_unsigned_bits(&args[1])?;
+    if b0 > op_bits || b1 > op_bits {
+        return None;
+    }
+    let cap = env.resolve_var_term(&args[0])?;
+    let base = env.resolve_var_term(&args[1])?;
+    Some((cap, base, op_bits))
 }
 
 fn match_mul_k_expr(env: &BoundEnv, expr: &Expr, res_bits: u32) -> Option<(String, u64)> {
@@ -903,6 +1041,12 @@ fn check_expr(expr: &Expr, env: &mut BoundEnv, accesses: &mut usize) -> bool {
                                 match_mul_k_expr(env, unwrapped, res_bits)
                             {
                                 env.mul_k_defs.insert(name.clone(), (idx_var, m, res_bits));
+                            } else if let Some((a, b, add_bits)) = match_add_terms(env, unwrapped) {
+                                env.add_defs.insert(name.clone(), (a, b, add_bits));
+                            } else if let Some((cap, base, sub_bits)) =
+                                match_sub_terms(env, unwrapped)
+                            {
+                                env.sub_defs.insert(name.clone(), (cap, base, sub_bits));
                             } else if let Some(t) = env.resolve_var_term(unwrapped) {
                                 let vt = IntTerm::Var(name.clone());
                                 env.le_edges.push((vt.clone(), t.clone()));
@@ -1243,5 +1387,134 @@ fn math.id(x:i32)->out:i32{
 ",
         );
         assert!(!has_proved_static_slice_bounds(&scalar_only));
+    }
+
+    #[test]
+    fn proves_guarded_sub_copy_loop_and_rejects_unguarded_or_off_by_one() {
+        let ok = parse_fn(
+            "\
+@epoch(1)
+@intent(\"Guarded scalar offset copy\")
+@provenance(human,1,t)
+@effects(mem.arg_mut)
+@fp(strict)
+fn codec.copy_guarded(src:Slice<u8>,dst:SliceMut<u8>,ip:u32,op:u32,src_len:u32,dst_cap:u32,len:u32)->out:i32{
+  if(alu::gt_u<bool>(alu::cast<u64>(src_len),src.len)){
+    return i32(-1);
+  }
+  if(alu::gt_u<bool>(alu::cast<u64>(dst_cap),dst.len)){
+    return i32(-1);
+  }
+  if(alu::gt_u<bool>(len,alu::sub<u32>(src_len,ip)[overflow=trap])){
+    return i32(-1);
+  }
+  if(alu::gt_u<bool>(len,alu::sub<u32>(dst_cap,op)[overflow=trap])){
+    return i32(-1);
+  }
+  for i:u32 in u32(0)..len{
+    let si:u32=alu::add<u32>(ip,i)[overflow=trap];
+    let di:u32=alu::add<u32>(op,i)[overflow=trap];
+    let b:u8=src[si]:u8;
+    set dst[di]=b;
+  }
+  return i32(0);
+}
+",
+        );
+        assert!(has_proved_static_slice_bounds(&ok));
+
+        let unguarded = parse_fn(
+            "\
+@epoch(1)
+@intent(\"Unguarded dst copy\")
+@provenance(human,1,t)
+@effects(mem.arg_mut)
+@fp(strict)
+fn codec.copy_unguarded(src:Slice<u8>,dst:SliceMut<u8>,ip:u32,op:u32,src_len:u32,dst_cap:u32,len:u32)->out:i32{
+  if(alu::gt_u<bool>(alu::cast<u64>(src_len),src.len)){
+    return i32(-1);
+  }
+  if(alu::gt_u<bool>(alu::cast<u64>(dst_cap),dst.len)){
+    return i32(-1);
+  }
+  if(alu::gt_u<bool>(len,alu::sub<u32>(src_len,ip)[overflow=trap])){
+    return i32(-1);
+  }
+  for i:u32 in u32(0)..len{
+    let si:u32=alu::add<u32>(ip,i)[overflow=trap];
+    let di:u32=alu::add<u32>(op,i)[overflow=trap];
+    let b:u8=src[si]:u8;
+    set dst[di]=b;
+  }
+  return i32(0);
+}
+",
+        );
+        assert!(!has_proved_static_slice_bounds(&unguarded));
+
+        let off_by_one = parse_fn(
+            "\
+@epoch(1)
+@intent(\"Off by one guarded copy\")
+@provenance(human,1,t)
+@effects(mem.arg_mut)
+@fp(strict)
+fn codec.copy_off_by_one(src:Slice<u8>,dst:SliceMut<u8>,ip:u32,op:u32,src_len:u32,dst_cap:u32,len:u32)->out:i32{
+  if(alu::gt_u<bool>(alu::cast<u64>(src_len),src.len)){
+    return i32(-1);
+  }
+  if(alu::gt_u<bool>(alu::cast<u64>(dst_cap),dst.len)){
+    return i32(-1);
+  }
+  if(alu::gt_u<bool>(len,alu::sub<u32>(src_len,ip)[overflow=trap])){
+    return i32(-1);
+  }
+  if(alu::gt_u<bool>(len,alu::sub<u32>(dst_cap,op)[overflow=trap])){
+    return i32(-1);
+  }
+  for i:u32 in u32(0)..len{
+    let si:u32=alu::add<u32>(ip,i)[overflow=trap];
+    let di:u32=alu::add<u32>(op,i)[overflow=trap];
+    let di1:u32=alu::add<u32>(di,u32(1))[overflow=trap];
+    let b:u8=src[si]:u8;
+    set dst[di1]=b;
+  }
+  return i32(0);
+}
+",
+        );
+        assert!(!has_proved_static_slice_bounds(&off_by_one));
+
+        let wrap_sub = parse_fn(
+            "\
+@epoch(1)
+@intent(\"Wrapping sub guard must not prove bounds\")
+@provenance(human,1,t)
+@effects(mem.arg_mut)
+@fp(strict)
+fn codec.copy_wrap_sub(src:Slice<u8>,dst:SliceMut<u8>,ip:u32,op:u32,src_len:u32,dst_cap:u32,len:u32)->out:i32{
+  if(alu::gt_u<bool>(alu::cast<u64>(src_len),src.len)){
+    return i32(-1);
+  }
+  if(alu::gt_u<bool>(alu::cast<u64>(dst_cap),dst.len)){
+    return i32(-1);
+  }
+  if(alu::gt_u<bool>(len,alu::sub<u32>(src_len,ip)[overflow=wrap])){
+    return i32(-1);
+  }
+  if(alu::gt_u<bool>(len,alu::sub<u32>(dst_cap,op)[overflow=wrap])){
+    return i32(-1);
+  }
+  for i:u32 in u32(0)..len{
+    let si:u32=alu::add<u32>(ip,i)[overflow=trap];
+    let di:u32=alu::add<u32>(op,i)[overflow=trap];
+    let b:u8=src[si]:u8;
+    set dst[di]=b;
+  }
+  return i32(0);
+}
+",
+        );
+        assert!(!has_proved_static_slice_bounds(&wrap_sub));
     }
 }
