@@ -108,8 +108,6 @@ int main(int argc, char** argv) {
     const std::uint32_t len32 = static_cast<std::uint32_t>(file_bytes.size());
     const std::uint32_t file_crc = crc32c_fn(ptr, len64, len32);
 
-    dlclose(lib);
-
     std::printf(
         "{\"abi_version\":\"0x%08x\",\"isa\":\"%s\",\"file_bytes\":%zu,"
         "\"file_crc32c\":\"0x%08x\",\"rfc3720_crc32c\":\"0x%08x\"}\n",
@@ -118,6 +116,7 @@ int main(int argc, char** argv) {
         file_bytes.size(),
         file_crc,
         rfc_crc);
+    dlclose(lib);
     return 0;
 }
 """
