@@ -4,12 +4,17 @@
 pub mod cbor;
 mod format;
 mod hash;
+mod mix;
 mod parser;
 
 use serde::{Deserialize, Serialize};
 
 pub use format::{format_aion_module, format_aion_node};
-pub use hash::{compute_node_hashes, encode_b2_obj, verify_effect_lattice, verify_specialist_lock};
+pub use hash::{
+    compute_node_hashes, decode_b2_obj, encode_b2_obj, verify_effect_lattice,
+    verify_specialist_lock,
+};
+pub use mix::*;
 pub use parser::parse_aion_module;
 
 pub const LANG_EPOCH: u32 = 1;
@@ -1133,5 +1138,177 @@ enum ab.Bad:u8{
             parse_aion_module(bad).unwrap_err().error_code,
             "INVALID_EFFECTS"
         );
+    }
+
+    #[test]
+    fn wave5_b2_obj_round_trip_all_variants() {
+        // 1. Hello world module (Fn + ExternCpp + ByteLit + SliceView + Call + Let + Return).
+        let hello = parse_aion_module(HELLO_MODULE).expect("hello parses");
+        for node in &hello {
+            let enc = encode_b2_obj(node);
+            let dec = decode_b2_obj(&enc).expect("hello b2 decodes");
+            assert_eq!(&dec, node);
+        }
+
+        // 2. Struct / Enum / Match / StructLit / Field / EnumLit / requires / ensures / oracle.
+        let struct_enum_src = "\
+@epoch(1)
+@intent(\"2D point\")
+@provenance(human,1,aion.test)
+@effects(pure)
+struct ab.Pt align(8){
+  x:f32,
+  y:f32,
+}
+
+@epoch(1)
+@intent(\"State machine\")
+@provenance(human,1,aion.test)
+@effects(pure)
+enum ab.State:u8{
+  Idle=0,
+  Running(u32)=1,
+  Fault(i32)=2,
+}
+
+@epoch(1)
+@intent(\"Match and construct\")
+@provenance(human,1,aion.test)
+@effects(pure)
+@fp(strict)
+@max_depth(8)
+@requires(alu::ge_s<bool>(x,i32(0)))
+@ensures(alu::ge_s<bool>(out,i32(0)))
+@oracle{alu::add<i32>(x,i32(1))[overflow=trap]}
+fn ab.step(x:i32,s:ab.State)->out:i32{
+  let p:ab.Pt=ab.Pt{x:f32(1.0),y:f32(2.0)};
+  let _px:f32=p.x;
+  let _idle:ab.State=ab.State::Idle;
+  let _run:ab.State=ab.State::Running(u32(7));
+  match(s){
+    ab.State::Idle=>i32(0),
+    ab.State::Running(v)=>alu::add<i32>(x,alu::cast<i32>(v))[overflow=trap],
+    ab.State::Fault(_)=>i32(1),
+  }
+}
+";
+        let se_nodes = parse_aion_module(struct_enum_src).expect("struct/enum parses");
+        for node in &se_nodes {
+            let enc = encode_b2_obj(node);
+            let dec = decode_b2_obj(&enc).expect("struct/enum b2 decodes");
+            assert_eq!(&dec, node);
+        }
+
+        // 3. ForRange / While / Assert / Unreachable / SetMut / IndexGet / Break / Continue / If / ArrayLit.
+        let loop_src = "\
+@epoch(1)
+@intent(\"Loops and mutation\")
+@provenance(human,1,aion.test)
+@effects(mem.arg_mut)
+@fp(strict)
+fn ab.loops(s:SliceMut<u32>,n:u32)->out:u32{
+  let mut acc:u32=u32(0);
+  let _arr:Array<u32,2>=Array<u32,2>[u32(1),u32(2)];
+  assert(alu::ge_u<bool>(s.len,alu::cast<u64>(n)));
+  for i:u32 in u32(0)..n step u32(1) @unroll(4) @invariant(alu::le_u<bool>(i,n)) @decreases(alu::sub<u32>(n,i)[overflow=trap]){
+    let cur:u32=s[i]:u32;
+    set acc=alu::add<u32>(acc,cur)[overflow=trap];
+    set s[i]=acc;
+    if(alu::eq<bool>(cur,u32(9))){
+      break;
+    }
+    if(alu::eq<bool>(cur,u32(0))){
+      continue;
+    }
+  }
+  let mut k:u32=n;
+  @max_iters(1024)
+  @invariant(alu::le_u<bool>(k,n))
+  @decreases(k)
+  while(alu::gt_u<bool>(k,u32(0))){
+    set k=alu::sub<u32>(k,u32(1))[overflow=trap];
+  }
+  if(alu::gt_u<bool>(acc,u32(100))){
+    unreachable();
+  }
+  return acc;
+}
+";
+        let loop_nodes = parse_aion_module(loop_src).expect("loop parses");
+        for node in &loop_nodes {
+            let enc = encode_b2_obj(node);
+            let dec = decode_b2_obj(&enc).expect("loop b2 decodes");
+            assert_eq!(&dec, node);
+        }
+
+        // 4. u64::MAX and F64Bits(u64::MAX) plus Vec<f32,16> / SimdLaneOp.
+        let extreme_node = TopNode::Fn(FnNode {
+            lang_epoch: LANG_EPOCH,
+            id: "ab.extreme_simd".to_string(),
+            intent: "Round-trip u64::MAX and SIMD".to_string(),
+            provenance: Provenance {
+                author: "human".to_string(),
+                epoch: LANG_EPOCH,
+                tool: "test".to_string(),
+            },
+            effects: vec!["pure".to_string()],
+            fp: "strict".to_string(),
+            max_depth: None,
+            inputs: vec![
+                Param {
+                    name: "a".to_string(),
+                    ty: Type::Vec {
+                        elem: Box::new(Type::F32),
+                        lanes: 16,
+                    },
+                },
+                Param {
+                    name: "mask".to_string(),
+                    ty: Type::U64,
+                },
+            ],
+            output: Param {
+                name: "out".to_string(),
+                ty: Type::Vec {
+                    elem: Box::new(Type::F32),
+                    lanes: 16,
+                },
+            },
+            requires: vec![Expr::ScalarAlu {
+                op: "eq".to_string(),
+                ty: Type::Bool,
+                args: vec![Expr::Ref("mask".to_string()), Expr::Lit(ScalarLit::U64(u64::MAX))],
+                overflow: None,
+                rounding: None,
+            }],
+            ensures: vec![],
+            scalar_oracle: Some(Expr::Lit(ScalarLit::F64Bits(u64::MAX))),
+            body: Expr::SimdLaneOp {
+                op: "vadd".to_string(),
+                elem_type: Type::F32,
+                lanes: 16,
+                args: vec![
+                    Expr::Ref("a".to_string()),
+                    Expr::SimdLaneOp {
+                        op: "vsplat".to_string(),
+                        elem_type: Type::F32,
+                        lanes: 16,
+                        args: vec![Expr::Lit(ScalarLit::F32Bits(1.0f32.to_bits()))],
+                        rounding: None,
+                        overflow: None,
+                    },
+                ],
+                rounding: Some("rn".to_string()),
+                overflow: Some("trap".to_string()),
+            },
+        });
+        let ext_enc = encode_b2_obj(&extreme_node);
+        let ext_dec = decode_b2_obj(&ext_enc).expect("extreme simd decodes");
+        assert_eq!(ext_dec, extreme_node);
+
+        // 5. Rejections: unknown tag, malformed type, missing field.
+        assert!(decode_b2_obj(&serde_json::json!({"k":"Nope","i":"x","e":1,"in":"","pr":{"a":"h","e":1,"t":"t"},"ef":[]})).is_err());
+        assert!(decode_b2_obj(&serde_json::json!({"k":"St","i":"x","e":1,"in":"","pr":{"a":"h","e":1,"t":"t"},"ef":[],"al":8,"fs":[{"n":"a","t":"Bad<1,2>"}]})).is_err());
+        assert!(decode_b2_obj(&serde_json::json!({"k":"Fn","i":"x","e":1})).is_err());
     }
 }

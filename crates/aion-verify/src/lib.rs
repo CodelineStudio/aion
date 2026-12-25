@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //! `aion-verify`: Shadow `rustc`, two-stage `ESBMC`, Tier-2 fuzz fallback & oracle checker (v0.2).
 
+pub mod bounds;
 mod esbmc;
 mod fuzz;
 mod shadow_rustc;
@@ -13,6 +14,7 @@ use std::time::Instant;
 use aion_ir::{AionDiagnostic, Expr, FnNode, TopNode, compute_node_hashes};
 use serde::{Deserialize, Serialize};
 
+pub use bounds::has_proved_static_slice_bounds;
 pub use esbmc::verify_esbmc_node;
 pub use fuzz::verify_tier2_fuzz_node;
 pub use shadow_rustc::verify_shadow_rustc;
@@ -256,6 +258,11 @@ fn verify_single_fn(
     passed: &mut bool,
 ) -> NodeReceipt {
     let mut fallback_reason: Option<&'static str> = None;
+    let static_bounds_note = if bounds::has_proved_static_slice_bounds(fn_node) {
+        ";static_bounds_proved"
+    } else {
+        ""
+    };
 
     if cfg.run_esbmc {
         match verify_esbmc_node(fn_node, all_nodes, cfg) {
@@ -267,7 +274,7 @@ fn verify_single_fn(
                     tier_ceil: VerificationTier::Tier1SmtProved,
                     backend: "esbmc".to_owned(),
                     elapsed_ms: 0,
-                    notes: "proved".to_owned(),
+                    notes: format!("proved{static_bounds_note}"),
                 };
             }
             Ok(VerificationTier::Tier2FuzzSanitized) => {
@@ -301,14 +308,16 @@ fn verify_single_fn(
                 tier_ceil: VerificationTier::Tier2FuzzSanitized,
                 backend: "fuzz_asan".to_owned(),
                 elapsed_ms: 0,
-                notes: "skipped_unsupported_fuzz_sig".to_owned(),
+                notes: format!("skipped_unsupported_fuzz_sig{static_bounds_note}"),
             };
         }
         match verify_tier2_fuzz_node(fn_node, all_nodes, cfg) {
             Ok(()) => {
                 let notes = match fallback_reason {
-                    Some(reason) => format!("{reason}:fuzz_passed_{}", cfg.fuzz_runs),
-                    None => format!("fuzz_passed_{}", cfg.fuzz_runs),
+                    Some(reason) => {
+                        format!("{reason}:fuzz_passed_{}{static_bounds_note}", cfg.fuzz_runs)
+                    }
+                    None => format!("fuzz_passed_{}{static_bounds_note}", cfg.fuzz_runs),
                 };
                 return NodeReceipt {
                     node_id: fn_node.id.clone(),
@@ -343,7 +352,10 @@ fn verify_single_fn(
         tier_ceil: VerificationTier::Tier2FuzzSanitized,
         backend: "skipped_disabled".to_owned(),
         elapsed_ms: 0,
-        notes: fallback_reason.unwrap_or("verifiers_disabled").to_owned(),
+        notes: format!(
+            "{}{static_bounds_note}",
+            fallback_reason.unwrap_or("verifiers_disabled")
+        ),
     }
 }
 
@@ -1331,5 +1343,166 @@ VERIFICATION FAILED
         assert!(rs.contains("mul_add("));
         assert!(rs.contains("let __dst: &mut [f32] = &mut *(dst);"));
         assert!(!rs.contains("unsafe "));
+    }
+
+    #[test]
+    fn fuzz_supports_struct_and_enum_state_step() {
+        let cfg_struct = StructDecl {
+            lang_epoch: LANG_EPOCH,
+            id: "ab.Cfg".to_owned(),
+            intent: "Step config".to_owned(),
+            provenance: prov(),
+            effects: vec!["pure".to_owned()],
+            align: 8,
+            fields: vec![
+                Param {
+                    name: "max_ticks".to_owned(),
+                    ty: Type::U32,
+                },
+                Param {
+                    name: "limit".to_owned(),
+                    ty: Type::I32,
+                },
+            ],
+        };
+        let state_enum = EnumDecl {
+            lang_epoch: LANG_EPOCH,
+            id: "ab.State".to_owned(),
+            intent: "State machine enum".to_owned(),
+            provenance: prov(),
+            effects: vec!["pure".to_owned()],
+            tag_type: Type::U8,
+            exhaustive: true,
+            variants: vec![
+                EnumVariant {
+                    name: "Idle".to_owned(),
+                    tag: 0,
+                    payload: None,
+                },
+                EnumVariant {
+                    name: "Running".to_owned(),
+                    tag: 1,
+                    payload: Some(Type::U32),
+                },
+                EnumVariant {
+                    name: "Fault".to_owned(),
+                    tag: 2,
+                    payload: Some(Type::I32),
+                },
+            ],
+        };
+        let step_fn = FnNode {
+            lang_epoch: LANG_EPOCH,
+            id: "ab.state_step".to_owned(),
+            intent: "Advance state enum using config struct".to_owned(),
+            provenance: prov(),
+            effects: vec!["pure".to_owned()],
+            fp: "strict".to_owned(),
+            max_depth: None,
+            inputs: vec![
+                Param {
+                    name: "s".to_owned(),
+                    ty: Type::Named("ab.State".to_owned()),
+                },
+                Param {
+                    name: "cfg".to_owned(),
+                    ty: Type::Named("ab.Cfg".to_owned()),
+                },
+            ],
+            output: Param {
+                name: "out".to_owned(),
+                ty: Type::Named("ab.State".to_owned()),
+            },
+            requires: vec![],
+            ensures: vec![],
+            scalar_oracle: None,
+            body: Expr::Match {
+                scrutinee: Box::new(Expr::Ref("s".to_owned())),
+                arms: vec![
+                    MatchArm {
+                        pat: Pattern::Enum {
+                            enum_id: "ab.State".to_owned(),
+                            variant: "Idle".to_owned(),
+                            payload: None,
+                        },
+                        body: Expr::EnumLit {
+                            enum_id: "ab.State".to_owned(),
+                            variant: "Running".to_owned(),
+                            payload: Some(Box::new(Expr::Lit(ScalarLit::U32(1)))),
+                        },
+                    },
+                    MatchArm {
+                        pat: Pattern::Enum {
+                            enum_id: "ab.State".to_owned(),
+                            variant: "Running".to_owned(),
+                            payload: Some(Box::new(Pattern::Bind("ticks".to_owned()))),
+                        },
+                        body: Expr::If {
+                            cond: Box::new(Expr::ScalarAlu {
+                                op: "lt_u".to_owned(),
+                                ty: Type::Bool,
+                                args: vec![
+                                    Expr::Ref("ticks".to_owned()),
+                                    Expr::Field {
+                                        base: Box::new(Expr::Ref("cfg".to_owned())),
+                                        name: "max_ticks".to_owned(),
+                                    },
+                                ],
+                                overflow: None,
+                                rounding: None,
+                            }),
+                            then_branch: Box::new(Expr::EnumLit {
+                                enum_id: "ab.State".to_owned(),
+                                variant: "Running".to_owned(),
+                                payload: Some(Box::new(Expr::ScalarAlu {
+                                    op: "add".to_owned(),
+                                    ty: Type::U32,
+                                    args: vec![
+                                        Expr::Ref("ticks".to_owned()),
+                                        Expr::Lit(ScalarLit::U32(1)),
+                                    ],
+                                    overflow: Some("wrap".to_owned()),
+                                    rounding: None,
+                                })),
+                            }),
+                            else_branch: Some(Box::new(Expr::EnumLit {
+                                enum_id: "ab.State".to_owned(),
+                                variant: "Fault".to_owned(),
+                                payload: Some(Box::new(Expr::Field {
+                                    base: Box::new(Expr::Ref("cfg".to_owned())),
+                                    name: "limit".to_owned(),
+                                })),
+                            })),
+                        },
+                    },
+                    MatchArm {
+                        pat: Pattern::Enum {
+                            enum_id: "ab.State".to_owned(),
+                            variant: "Fault".to_owned(),
+                            payload: Some(Box::new(Pattern::Wild)),
+                        },
+                        body: Expr::EnumLit {
+                            enum_id: "ab.State".to_owned(),
+                            variant: "Idle".to_owned(),
+                            payload: None,
+                        },
+                    },
+                ],
+            },
+        };
+        let nodes = vec![
+            TopNode::Fn(step_fn.clone()),
+            TopNode::Enum(state_enum),
+            TopNode::Struct(cfg_struct),
+        ];
+        assert!(fuzz::can_fuzz_signature(&step_fn, &nodes));
+        let cpp = fuzz::emit_fuzz_cpp(&step_fn, &nodes, 100_000).expect("emit struct/enum fuzz");
+        assert!(cpp.contains("struct aion_ty_ab__State"));
+        assert!(cpp.contains("struct aion_ty_ab__Cfg"));
+        assert!(cpp.contains("aion_gen_aion_ty_ab__State"));
+        assert!(cpp.contains("aion_gen_aion_ty_ab__Cfg"));
+        assert!(cpp.contains("payload_Running"));
+        assert!(cpp.contains("payload_Fault"));
+        assert!(cpp.contains("UINT32_C(100000)"));
     }
 }
