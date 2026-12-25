@@ -111,7 +111,7 @@ type phys.Meters=f32;
 
 ## 4. Wire Codecs (`C1t_cc`, `C2t_cc`, `B2`, `B2-obj`, `.aib`) & `LARK_RFC012`
 
-Exact tag parity with `RFC-011` §2.3 (`node_k = 11`, `expr_tags = 28`, `top_keys = 57`; **`"Cd"`** and **`"Nt"`** avoid `"Cn"` collision). **`ConstDecl.al` Wire Rule:** `B2` uses fixed arity-5 with `al: jint | null` (`null` = natural align); `B2-obj` and `0xA1` CBOR **omit `al` when absent** (no `null`, matching `SPEC-002` §2.2). **`ConstDecl.va` (`ConstVal`)** strictly uses frozen `RFC-011`/`T27` tags (no bare untyped JSON arrays): `ArrayLit` `["A",T,n,[e0,...]]` / `{"k":"A","t":T,"n":n,"vs":[e0,...]}`, `Lit` `["Lt",t,v]` / `{"k":"Lt","t":t,"v":v}`, `FpConst` `["Fp",t,"0x..."]` / `{"k":"Fp","t":t,"bits":"0x..."}`, or `aib_ref` `["Ab",p,h]` / `{"k":"Ab","p":p,"h":h}` (`ConstDecl.va`-only).
+Exact tag parity with `RFC-011` §2.3 (`node_k = 11`, `expr_tags = 28`, `top_keys = 58` — registering `"md": "max_depth"` in `0xA1`, matching `RFC-013`; **`"Cd"`** and **`"Nt"`** avoid `"Cn"` collision). **`ConstDecl.al` Wire Rule:** `B2` uses fixed arity-5 with `al: jint | null` (`null` = natural align); `B2-obj` and `0xA1` CBOR **omit `al` when absent** (no `null`, matching `SPEC-002` §2.2). **`ConstDecl.va` (`ConstVal`)** strictly uses frozen `RFC-011`/`T27` tags (no bare untyped JSON arrays): `ArrayLit` `["A",T,n,[e0,...]]` / `{"k":"A","t":T,"n":n,"vs":[e0,...]}`, `Lit` `["Lt",t,v]` / `{"k":"Lt","t":t,"v":v}`, `FpConst` `["Fp",t,"0x..."]` / `{"k":"Fp","t":t,"bits":"0x..."}`, or `aib_ref` `["Ab",p,h]` / `{"k":"Ab","p":p,"h":h}` (`ConstDecl.va`-only).
 
 | Kind | `C1t_cc` Surface (`.aion`) | `B2` IPC Tuple (Non-Masked) | `B2-obj` MCP Object (`json_schema`) | `.aib` CBOR |
 | :--- | :--- | :--- | :--- | :---: |

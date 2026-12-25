@@ -64,7 +64,7 @@ flowchart LR
 
 ## 3. MCP Tool Surface, `B2-obj` Decoding & Atomic Commit Protocol
 
-### 3.1 Tool Catalog (`11` Tools, Closed `B2-obj` `json_schema` Envelopes)
+### 3.1 Tool Catalog (`12` Tools, Closed `B2-obj` `json_schema` Envelopes)
 | Tool | Allowed Roles | Request Core Fields (`additionalProperties: false`) | Effect / Gate |
 | :--- | :--- | :--- | :--- |
 | `get_node` | All | `{node_id, format:"c1t_cc"\|"b2_obj", include_receipts?:bool}` | RO; returns `a1..a4` + AST + tier |
@@ -78,6 +78,7 @@ flowchart LR
 | `run_fuzz_campaign` | `breaker`, `human` | `{node_id, seed?, runs<=100000, budget_ms<=250}` | Bounded `libFuzzer`+`ASan`/`UBSan` under `fuzz_tier2` (or `ffi_quarantine` if `:effects [ffi.external]`) |
 | `approve_idiom` | `human` (`arch` prop.) | `{node_id, idiom_id, tags[], isa_mask}` | Inserts `0xF5` record w/ valid `0xB1`/`0xB2` |
 | `ingest_human_diff` | `spec`, `arch`, `human` | Exact `RFC-004` §6.1 schema (`base_proj_hash`, `sidecar_path`, `unified_diff`) | One-way advisory re-ingestion |
+| `ingest_cpp_header` | `arch` | `{header_rel_path, target_abi?, limit<=16, cursor?}` | Bounded RO preview (`B2-obj`, `<=2048` tok / `<=8 KiB`, no disk mutation; `RFC-006` §4.4, `SPEC-CPP-SHIM-GEN`, `ROADMAP.md`) |
 
 - **Optimistic Concurrency & Idempotency:** Every mutating tool (`patch_impl`, `propose_contract`) carries `expected_hashes: {a1, a2, a3, a4}` (required on `patch_impl`); mismatch emits `MCP_PRECONDITION_FAILED` without mutating disk. Optional `idempotency_key` (`<= 64 B` ASCII) deduplicates retried requests against an in-memory/SQLite TTL ring (`MCP_IDEMPOTENCY_CONFLICT` if same key arrives with a different payload digest).
 - **Minimal `patch_impl` Wire Example (`B2-obj` `specialist` Scope, Zero Contract Keys):**

@@ -1,6 +1,6 @@
 # INFRA-002: Windows/macOS Cross-DLL, CRT, SEH & Authenticode CI Runner
 
-**Status:** Draft (`spec:review`) | **Milestone:** `v0.3.0` (scales through `v1.0.0`) | **SemVer:** `minor`
+**Status:** `spec:green` | **Milestone:** `v0.3.0` (scales through `v1.0.0`) | **SemVer:** `minor`
 **Governs:** `crates/aion-runtime`, `crates/aion-codegen-cpu`, `crates/aion-mcp`, native Windows/macOS CI orchestration
 **Enforces:** Master Contracts `1, 2, 4, 6, 7, 9, 10, 11` (WSL2 companion enforces Contract `8`)
 **Upstream:** `INFRA-001`, `RFC-002` (§6), `RFC-004` (§3.2), `RFC-008`, `RFC-011`, `RFC-014`, `SPEC-001` (§4/§10), `SPEC-002` (§5–§6), `SPEC-STENCIL-FMT` (§6–§9), `SPEC-PROJECTION-DIAG-MAP`, `#43` (`SPEC-ABI-SIGN-TRUST`)
@@ -96,7 +96,7 @@ Every wave touching `aion-runtime`, `ExternCppNode`, or stencil loading MUST sat
 
 ## 6. Proof-Gate Scan, `RFC-011` Fixtures & Normalized Diagnostics
 
-- **Tier-2 Opaque-FFI Proof Gate (Contract 6):** Stage `2` scans all emitted C++23/`clang-cl`/MSVC stub TUs and fails immediately (`EXIT_UNPROVED_ASSUME = 41`) if any Tier-2 (`:fuzz-sanitized`) or `ExternCppNode` boundary emits `[[assume`, `__builtin_assume`, MSVC `__assume(`, `__builtin_unreachable`, or `__restrict` without a valid Tier-1 receipt (`BLAKE3(contract_hash || body_hash || verifier_version)`).
+- **Tier-2 Opaque-FFI Proof Gate (Contract 6):** Stage `2` scans all emitted C++23/`clang-cl`/MSVC stub TUs and fails immediately (`EXIT_UNPROVED_ASSUME = 41`) if any Tier-2 (`:fuzz-sanitized`) or `ExternCppNode` boundary emits `[[assume`, `__builtin_assume`, MSVC `__assume(`, `__builtin_unreachable`, or `__restrict` without a valid Tier-1 receipt (`BLAKE3-256(0xB1 || contract_hash || body_hash || u32_le(fp_reassoc_max_ulp) || verifier_version)`).
 - **Zero-Secret Signing Hygiene (`RFC-011` §1.2):** Ephemeral CA private keys live strictly inside run-local `pki\` (`0600` / restricted ACL), are deleted in Stage `4`, and are never logged, uploaded as CI artifacts, or embedded in `.aion`/`.aib`/`ConstDecl` fixtures.
 - **Contract 9 Normalization (`SPEC-PROJECTION-DIAG-MAP`):** Raw MSVC (`C:\aion\...`, `GetLastError()`, `WinVerifyTrust` HRESULTs, SEH codes), `clang-cl`, `dumpbin`, `signtool`, `codesign`, `otool`, and `dlerror()` output passes through the 6-stage pipeline: Stage 2 strip-only (ANSI/CRLF/bidi) → Stage 3 tool adapter → Stage 4 `.aion.map.json` dual-index lookup (trampoline stub TUs carry sidecars tagging `extern_trampoline`) → Stage 5 host-path/address/HRESULT redaction + `RFC-011` §1.2 `encode_bytelit` → Stage 6 canonical sorted-key 5-field JSON strictly **`<= 250` UTF-8 B** (`repair_op <= 16 B`).
 

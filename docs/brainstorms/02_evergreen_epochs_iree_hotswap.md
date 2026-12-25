@@ -25,7 +25,7 @@ flowchart LR
 ```
 
 - **Codec & Syntax Baseline (`RFC-011`):** Source stays **`C1t_cc`** (2-space indent, zero tabs/CRLF, universal `::`, explicit `return`, `?`, `break`/`continue` banned in `for_lanes`, trailing `,\n` on multiline `struct`/`storage`/`enum`/`match`/`@policy`(>=2 keys)/`@route`, forbidden in params/call args/`@ext`). MCP uses **`B2-obj`** Draft 2020-12 `json_schema` (unconstrained `type: string`, `additionalProperties: false`, zero `prefixItems`, `slices=None`) + post-parse `aion-ir` checks; internal IPC uses `B2`; binary caches/sidecars use **`Tuple-CBOR` (`.aib`, `<=64 MiB`, depth `<=64`, no indefinite lengths/dup keys)**; `ByteLit <= min(4096 B, node<=2048 tok)`.
-- **Domain-Tag Reservation Hygiene:** `0xA1..0xFD` are allocated (`SPEC-001`, `SPEC-002`, `SPEC-STENCIL-FMT`, `RFC-004`, `SPEC-HYBRID-REPLAY-TAPE`, `SPEC-FLIGHT-RECORDER`, `RFC-005`, `RFC-009`, `SPEC-EFFECT-CAP-TAPE` reserved `0xF8..0xFB`, `RFC-008` `0xFC`, `SPEC-IDIOM-DB-SCHEMA` `0xFD`). **This brainstorm claims zero new domain tags**; future child RFCs allocate from `0xFE..0xFF` or versioned sub-tags under `0xB*`/`0xC*` via `semver:major` registry updates.
+- **Domain-Tag Reservation Hygiene:** `0xA1..0xFD` are allocated (`SPEC-001`, `SPEC-002`, `SPEC-STENCIL-FMT`, `RFC-004`, `SPEC-HYBRID-REPLAY-TAPE`, `SPEC-FLIGHT-RECORDER`, `RFC-005`, `RFC-009`, `SPEC-EFFECT-CAP-TAPE` reserved `0xF8..0xFB`, `RFC-008` `0xFC`, `SPEC-IDIOM-DB-SCHEMA` `0xFD`). **`0xFE` is strictly reserved for `RFC-006` `assimilate_receipt_hash` and `0xFF` remains reserved.** **This brainstorm claims zero new domain tags**; its spawned child specs allocate **`0xB6..0xB8`** (`SPEC-EGGLOG-RULESET`) and **`0xCB..0xCD`** (`SPEC-MINI-MODEL-IREE`).
 
 ---
 
@@ -174,7 +174,7 @@ model dsp.denoise_m hash("<blake3-hex32>") quant(fp16) runtime(iree_cuda_sm120)
 1. **Default `MiniModelNode` `iree_runtime` packaging:** `.aim` `extern_libs[]` plugin (recommended for `v0.5`) vs trimmed static link for single-binary `--package=fat-static`?
 2. **Synchronous hot-swap state ceiling:** Confirm `<= 4 MiB` synchronous pause threshold before requiring `SPEC-LIVE-SWAP-SHADOW` double-buffered migration.
 3. **`egglog` invocation in MCP:** Keep `egglog` strictly offline/CI-triggered (`optimize_capsule` batch tool) or expose it to `Silicon Specialist` during interactive edits?
-4. **Domain-tag allocation (`0xFE..0xFF`):** Reserve `0xFE` for `egglog` proof-trace bundle digests and `0xFF` for `MiniModelNode` chunked-artifact manifests, or use `0xB*`/`0xC*` sub-tags?
+4. **Domain-tag allocation (resolved by child specs):** `0xFE` remains strictly reserved for `RFC-006` `assimilate_receipt_hash` and `0xFF` remains reserved; confirm registry sync of **`0xB6..0xB8`** (`SPEC-EGGLOG-RULESET`: ruleset/trace/proposal digests) and **`0xCB..0xCD`** (`SPEC-MINI-MODEL-IREE`: model/chunk manifests).
 
 ---
 

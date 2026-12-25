@@ -33,11 +33,11 @@
        int32_t va = __t0.ok; // Legal in C++23: break never bypasses initialization
        __ret = {true, va, 0}; __ret_init = true;
      } while (false);
-   __exit: // AionDropFn(ctx,ptr,size,align) + atomic Epoch Quiescent Counter dec run here
+   __exit: // AionDropFn(ctx,ptr,size,align) runs here; atomic Epoch Quiescent Counter dec runs in caller-side trampoline AFTER callee return
      assert(__ret_init && ensures_pred(__ret)); return __ret;
    }
    ```
-   - **Contract 11 Cross-DLL Lifecycle:** On every early `return`/`?`, the single `__exit:` epilogue deterministically runs `AionDropFn(ctx, ptr, size, align)` cleanup and decrements the atomic **Epoch Quiescent Counter** (preventing cross-CRT leaks and `@migrate` unload deadlocks). Allocations never cross mismatched CRT heaps (`ucrtbase`/MT/MD/Debug/Release); third-party libs load via `RTLD_LOCAL|RTLD_NOW` / `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32` + `ExternVTable`. `MXCSR`/denormal normalization, `VZEROUPPER`, and `noexcept`/`catch(...)` → `AionStatus` trampolines execute **strictly at `ExternCppNode` transitions** (zero penalty on internal `__vectorcall`/`sysv_abi` AION-to-AION `__exit:` returns). `Result<T,E>`/`Option<T>`/named-`Struct` crossing `AionAbiV1` MUST be `#[repr(C)]` `AbiType`-only via `AionStatus` + trailing `T* out_ret` (register SROA applies only to internal AION-to-AION calls).
+   - **Contract 11 Cross-DLL Lifecycle:** On every early `return`/`?`, the single `__exit:` epilogue deterministically runs `AionDropFn(ctx, ptr, size, align)` cleanup, while the atomic **Epoch Quiescent Counter** decrement runs in the **caller-side trampoline strictly AFTER callee return** (preventing unload-while-executing races, cross-CRT leaks, and `@migrate` unload deadlocks per `RFC-002`/`004`/`008`/`009`/`011`/`013`/`014`). Allocations never cross mismatched CRT heaps (`ucrtbase`/MT/MD/Debug/Release); third-party libs load via `RTLD_LOCAL|RTLD_NOW` / `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32` + `ExternVTable`. `MXCSR`/denormal normalization, `VZEROUPPER`, and `noexcept`/`catch(...)` → `AionStatus` trampolines execute **strictly at `ExternCppNode` transitions** (zero penalty on internal `__vectorcall`/`sysv_abi` AION-to-AION `__exit:` returns). `Result<T,E>`/`Option<T>`/named-`Struct` crossing `AionAbiV1` MUST be `#[repr(C)]` `AbiType`-only via `AionStatus` + trailing `T* out_ret` (register SROA applies only to internal AION-to-AION calls).
 5. **Epoch Compatibility & Epoch-1 Desugaring:** `Return` (`k:"Return"` / `B2:"Rt"`) is `semver:major` (`SPEC-002` §1). For Epoch-1 lowering without adding `Return` to `0xA1..0xA3`, desugaring early `return`/`?`/`break`/`continue` **inside loops** cannot use pure nested `Let`/`If`/`Match` — it requires explicit **CPS / exit-flag threading** (`bool __done` / `Option<R>` state).
 6. **Deterministic `?` Desugaring:** `let va:i32=check_pos(a)?;` desugars verbatim to `let va:i32=match(check_pos(a)){ Ok(v)=>v, Err(e)=>{ return Err(e); }, };` (exact `E`-type match, zero `From` widening, zero exceptions/RTTI; parses cleanly in `LARK_T29`, §5.4).
 
@@ -90,11 +90,12 @@ const_slot hw.gpu_n:u32=probe(gpu_crossover_n,u32(65536),u32(1024)..u32(1048576)
 - **Bounds, Immutability & Types:** Explicit `min..max` bounds required in source and hashed in **`0xA1`** (`min <= default <= max`); types restricted to immediate-patchable scalars **`u32 | u64 | i32 | i64`** (ban `Batch`/`SliceMut`/`Result`/floats). Power-of-two check enforced on ring/arena masks. Strictly immutable (`set_stmt`/`mut`/`SliceMut` alias banned, `E0384`). **Forbidden inside `scalar_oracle`, `@requires`, `@ensures`, and `Array` lengths.** Probed overrides can **never** bypass host safety caps (`cuda_mem_cap_mb <= 1536`).
 - **Symbolic Proof & Cache Flush:** `ESBMC` MUST quantify `const_slot` **symbolically over `[min, max]`** — constant-folding the default invalidates Tier-1 `0xB1` receipts when patched at boot (§5.2). Staging RW→RX patching invokes **`FlushInstructionCache` (Windows)** or **`__builtin___clear_cache` (POSIX/ARM64)**; under HVCI/W^X denial, lowers transparently to `PROT_READ`/`PAGE_READONLY` `ConstantTable` + `fat-static` slices.
 
-### 4.2 `@route` + `@variant` + `@oracle` + `split_cpu_pct` (Contract 8, `SPEC-001` §9)
+### 4.2 `@route` + `@variant` + `@oracle` + `policy_ext` `hybrid.*_ratio_pm` (Contract 8, `SPEC-001` §9)
 ```aion
 @epoch(1)
 @effects(device.dispatch,io.fs)
-@policy(hybrid_split=true,split_cpu_pct=25,gpu_sat_limit=8,cuda_mem_cap_mb=1536)
+@policy(hybrid_split=true,gpu_sat_limit=8,cuda_mem_cap_mb=1536)
+@policy_ext{hybrid.cpu_simd_ratio_pm=250,hybrid.gpu_ratio_pm=750}
 @route(
   ColdDisk=>io.unpack_and_fma(fallback=x86-avx512),
   HostAoSoA=>dsp.avx512(fallback=x86-avx512),
@@ -112,7 +113,7 @@ fn dsp.route_fma(x:f32,gain:f32,bias:f32)->out:f32{
 ```
 - **Target Parity & Predicate Separation:** Uses `SPEC-001` §9's closed **hyphenated** 12-target enum (`x86-avx512`, `cuda-sm120`, `arm64-neon`, `slang-spirv`, `iree-npu`, etc.; underscored names rejected §5.4). Separates boolean saturation predicate **`on=`** from fallback target **`fallback=`**. **Zero mid-loop ISA/vendor queries** (e.g., `has_avx512`) inside `FnNode` loops.
 - **Contract 5/1/9 Invariants:** Every routed callee MUST satisfy **`effects(route_target) subset_eq effects(caller)`** (`ColdDisk` disk read requires `io.fs`!) and match the enclosing `contract_hash`/`oracle_hash`.
-- **NPU & `split_cpu_pct` Determinism:** Extends `T09`'s indirect table slot to `(residency_tag: 2b, sat_bits: 2b)` (adding NPU queue-saturation bit alongside `gpu_queue_saturated`, reconciling `MiniModelNode` `model_hash`/`quant`/`runtime`). `split_cpu_pct` (`0..100`) partitions chunks aligned to `lcm(16, 32)` with fused `AoSoA-16 ↔ SoA-32` transpose at the boundary and deterministic chunk-order reduction trees under `:fp :strict`.
+- **NPU & `policy_ext` `hybrid.gpu_ratio_pm` / `hybrid.cpu_simd_ratio_pm` Determinism:** Extends `T09`'s indirect table slot to `(residency_tag: 2b, sat_bits: 2b)` (adding NPU queue-saturation bit alongside `gpu_queue_saturated`, reconciling `MiniModelNode` `model_hash`/`quant`/`runtime`). Keeping `Policy` closed at **20 keys**, `policy_ext` **`hybrid.gpu_ratio_pm` / `hybrid.cpu_simd_ratio_pm`** (`0..=1000`, `sum==1000`) partition chunks aligned to `lcm(16, 32)` with fused `AoSoA-16 ↔ SoA-32` transpose at the boundary and deterministic chunk-order reduction trees under `:fp :strict`.
 
 ### 4.3 `storage` Disk Layout + Zero-Copy `transcode` (Contract 8)
 ```aion
@@ -216,7 +217,7 @@ eff: "pure" | "mem.arg_mut" | "state.ephemeral" | "arena.alloc" | "device.dispat
 | Nominal newtype | `type id=T;` (`wrap`/`raw`) | Top `k:"Nt"` | `{"k":"NewtypeDecl","id","ty"}` | `0xA1` | **`major`** |
 | `rebind` | `rebind x:T=expr;` | Lowers to fresh SSA `"L"` | Fresh SSA `Let` | `inh` (`0xA3`) | `minor` |
 | `@gate`/`const_slot` | `const_slot id:int=probe(k,def,lo..hi);` | Top `k:"Gs"` | `{"k":"ConstSlotDecl","id","ty","key","def","min","max"}` | `0xA1` (bounds+def) | **`major`** |
-| `@route` / `@policy` | `@route(Res=>f(on=?,fallback=t))` | Top **`"ro"`** *(not `"rt"`=`rtld`!)* + `po."scp"` | `{"k":"RouteSpec","arms":[{"res","callee","on","fallback"}]}` | `0xA4` | `minor`/`major` |
+| `@route` / `@policy_ext` | `@route(Res=>f(on=?,fallback=t))` | Top **`"ro"`** *(not `"rt"`=`rtld`!)* + `px` (`hybrid.*_ratio_pm`) | `{"k":"RouteSpec","arms":[{"res","callee","on","fallback"}]}` | **`0xA3`** (`body_hash`, `ro`) / `0xA4` (`px`) | `minor`/`major` |
 | `storage` `bounds`/`transcode` | `f:f16 @bits(0,16) bounds(..) transcode(fn)` | `"bd"`, `"tc"` in `s_field` | `{"bounds":[lo,hi],"transcode":fn}` | `0xA1` | `major` |
 | `@deprecated` / `migrate` | `@deprecated(...)` / `migrate id` | `"dep"` meta / Top `k:"Mg"` | `{"k":"MigrateDecl","id","from_epoch","src_ty","dst_ty"}` | **`None`** / `0xA1`+`0xA3` | `minor` / **`major`** |
 
@@ -228,4 +229,4 @@ eff: "pure" | "mem.arg_mut" | "state.ephemeral" | "arena.alloc" | "device.dispat
 - **Spawned Child Cards (`semver:major` requires human `/approve` from `kuncarous`):**
   1. **`docs/rfcs/RFC-012_const_tables_and_unit_newtypes.md`** (`pipeline:rfc`, `semver:major`): `ConstDecl` (`0xA1` fixed, `@align`, transitive `0xA1`/`0xA2` hashing) & nominal `NewtypeDecl` (`#[repr(transparent)]`, `.raw()`/`::wrap`, `AionAbiV1`).
   2. **`docs/rfcs/RFC-013_control_flow_return_try_and_loop_proofs.md`** (`pipeline:rfc`, `semver:major`): Hybrid `return`, `?` desugar, Epoch-1 CPS threading, scoped `do/while(false)`/`'__exit` lowering, `for_lanes` ban (incl. `?` & masked `assert`), bounded `while` (`@max_iters<=65536`, inductive proof, `--overflow-check`, no `--no-unwinding-assertions`), `rebind`/no-shadow, `B2`/`B2-obj` schema.
-  3. **`docs/rfcs/RFC-014_boot_gate_route_transcode_and_migrate.md`** (`pipeline:rfc`, `semver:major`): `@gate`/`const_slot` (`[min,max]`, symbolic ESBMC, `FlushInstructionCache`/HVCI RO), hyphenated `@route` (`on=`/`fallback=`, `iree-npu`/`slang-spirv`, `split_cpu_pct`), `storage bounds`/`transcode`, `@deprecated`/`migrate` (`tombstones.rs`, `body_ext` legality, Contract 11 `__exit:` lifecycle, WSL2 silicon matrix).
+  3. **`docs/rfcs/RFC-014_boot_gate_route_transcode_and_migrate.md`** (`pipeline:rfc`, `semver:major`): `@gate`/`const_slot` (`[min,max]`, symbolic ESBMC, `FlushInstructionCache`/HVCI RO), hyphenated `@route` (`on=`/`fallback=`, `iree-npu`/`slang-spirv`, `policy_ext` `hybrid.gpu_ratio_pm`/`hybrid.cpu_simd_ratio_pm`), `storage bounds`/`transcode`, `@deprecated`/`migrate` (`tombstones.rs`, `body_ext` legality, Contract 11 `__exit:` lifecycle, WSL2 silicon matrix).

@@ -4,6 +4,8 @@
 **Target Contracts:** Contract 1 (wire identity & 4-way `BLAKE3-256`), Contract 2 (`~18`-primitive AST & `llguidance <= 100µs/token`), Contract 10 (node token ceiling `<= 2048`), Contract 11 (`ExternCppNode` cross-DLL boundary projection)
 **Decision Summary:** Retain **canonical sorted-key single-line JSONL** as the authoritative LLM-facing `.ain`/`.aic`/`.aim` wire format, paired with **RFC 8949 canonical CBOR** strictly for internal 4-way `BLAKE3-256` hashing and disk/IPC caching. Enable `llguidance` default `slices` optimization in `aion-mcp` to hold `128K`-vocab `p99` masking latency at **`35.70 µs/token`** (18.1x faster `p95` than unsliced matching).
 
+> **Superseded Note:** Superseded by `T27` (`03_canonical_braced_and_tuple_codec.md`) and `RFC-011`, which adopt **`C1t_cc` braced `.aion`** as the primary on-disk format, **`B2-obj` MCP `json_schema`** (`slices=None`), and **`.aib` CBOR** caches.
+
 ---
 
 ## 1. Research Questions & Pass/Fail Thresholds

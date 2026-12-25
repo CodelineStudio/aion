@@ -29,7 +29,7 @@
   - `k2`: `slab_validate_handle` (`:slab-generational` bounds + generation match — Contract 4).
   - `k3`: `fma_clamp_strict` (IEEE-754 `--floatbv` finite non-NaN FMA-clamp — Contract 3).
   - `k4`: `unpack_i16_norm` (`int16_t`→`float` `--floatbv` disk transcoder finiteness — Contract 8).
-  - `k5`: `aion_abi_check` (Contract 11 `AionAbiV1` handshake: `struct_size`, `lang_epoch`, `isa_mask`, caller-owned `(buf_cap, req_len, out_len)` bounds).
+  - `k5`: `aion_abi_check` (Contract 11 `AionAbiV1` handshake: `lang_epoch`, `isa_mask`, caller-owned `(buf_cap, req_len, out_len)` bounds; 32-byte `AionHostCaps` has no `struct_size` field per `SPEC-001`/`RFC-008`/`RFC-003`).
   - `k6`: `pipeline_top` (3-stage linear/bitwise pipeline: `step_add_bound` → `step_scale_clamp` → `step_align_down`).
   - `k7`: `hard_hash_fold` (32-iteration nonlinear xorshift + multiply loop, `--unwind 33`).
   - `k8`: `deep_pipeline` (`mix_stage_a` → `mix_stage_b` → `mix_stage_c`, 6-round nonlinear mix + modulo leaves for compositional vs. monolithic stress testing).
@@ -120,7 +120,7 @@ Execution of `100k` ASan/UBSan oracle iterations takes only **`11.4 ms`**, leavi
 | **Compositional Boundary** | Function-level contracts | Dependent signatures | `--replace-call-with-contract` (**`>7,500x` solve speedup**) |
 | **Transitive Soundness & UB Elision** | Language-level guarantees | Type-sound erasure | **Proof-gated `[[assume]]`**, `__builtin_trap()` on Tier 2 |
 | **Float Semantics (`:fp :strict`)** | Limited bit-exact FP SMT | Typically abstract/non-bit-exact | **Native `--floatbv` (`4–60 ms` on `bitwuzla 0.9.0`)** |
-| **Proof Caching & Anti-Tampering** | Text-file coupling | Text-file coupling | **`BLAKE3(contract_hash \|\| body_hash \|\| verifier_version)`** |
+| **Proof Caching & Anti-Tampering** | Text-file coupling | Text-file coupling | **`BLAKE3-256(0xB1 \|\| contract_hash \|\| body_hash \|\| u32_le(fp_reassoc_max_ulp) \|\| verifier_version)`** |
 
 *(No external timing numbers are claimed for Blood or Rattle because neither toolchain is installed in this offline container.)*
 
@@ -131,5 +131,5 @@ Execution of `100k` ASan/UBSan oracle iterations takes only **`11.4 ms`**, leavi
 1. **Default Solver Pin (Feeds `RFC-003` / `crates/aion-verify`):** Pin **`bitwuzla`** (`--bitwuzla`) as the mandatory default ESBMC backend, with `cvc5` as an optional secondary retry only for explicit offline deep-proof CI lanes (not the `300 ms` interactive loop). Never use `z3` or `boolector` as the default for `--floatbv` or nonlinear bit-vector nodes.
 2. **Clarify Contract 6's `300 ms` Budget Split (Feeds `RFC-003` / `docs/00_MASTER_CONTRACTS.md`):** Update/clarify in `RFC-003` that the `300 ms/node` cap bounds **symex + SMT solving** (`1–229 ms` measured), while ESBMC's **`~403–541 ms` Clang/GOTO frontend cost** is amortized at the `.aic`/`.aim` capsule level via a **batched unity-file or persistent `.goto` worker** (similarly, cache Tier-2 ASan/UBSan harness preambles to keep total fallback latency `<250 ms`).
 3. **Synthesized Harness Generation (Feeds `crates/aion-verify`):** Never invoke bare `esbmc --function fn` on pointer-taking `.ain` nodes or concrete `main()` wrappers. `aion-verify` **MUST** synthesize non-aliasing backing-object harnesses (`nondet_*()` structs + `__ESBMC_assume` preconditions) for every pointer/buffer parameter (including Contract 11 `AionAbiV1` structs).
-4. **Transitive Tier-1/Tier-2 Receipt Tracking (Feeds `RFC-003`):** Compositional verification MUST propagate a `tier_ceil = min(self_tier, min(callee_tier))` flag into each proof receipt keyed by `BLAKE3(contract_hash || body_hash || verifier_version)`. A caller verified compositionally against a Tier-2 callee MUST remain guarded (`__builtin_trap()`) until all callees reach Tier 1 `:smt-proved`.
+4. **Transitive Tier-1/Tier-2 Receipt Tracking (Feeds `RFC-003`):** Compositional verification MUST propagate a `tier_ceil = min(self_tier, min(callee_tier))` flag into each proof receipt keyed by `BLAKE3-256(0xB1 || contract_hash || body_hash || u32_le(fp_reassoc_max_ulp) || verifier_version)`. A caller verified compositionally against a Tier-2 callee MUST remain guarded (`__builtin_trap()`) until all callees reach Tier 1 `:smt-proved`.
 5. **v0.2.0 Verification Gate:** Re-benchmark the persistent/unity-file ESBMC worker and precompiled Tier-2 `libFuzzer` runner inside `crates/aion-verify` once `T12` enters Macro-Phase B, verifying `<300 ms` end-to-end amortized latency per modified `.ain` node across a `50`-node `.aic` capsule.

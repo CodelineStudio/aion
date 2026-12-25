@@ -1,5 +1,8 @@
 # RFC-001: Canonical ~18-Primitive AST, `.ain`/`.aic`/`.aim` Containers & 4-Way Split `BLAKE3` Hashing
 
+> [!IMPORTANT]
+> **Superseded Primary Wire Format (`RFC-011`):** `RFC-011` supersedes the verbose JSONL primary on-disk format described in this initial Phase-A draft with **`C1t_cc` pretty-canonical braced `.aion`** on disk, **`B2-obj`** for MCP `json_schema` payloads (+ post-parse `aion-ir` validation), **`Tuple-CBOR` (`.aib`)** binary caches, and **`ByteLit`** raw byte literals — expanding the schema to **11 top-level kinds**, **28 expr/atom tags**, and **68 `RESERVED_CONTRACT_KEYS`** (`top_keys=58` per `RFC-013`). Retain this RFC for foundational 4-way split hashing and container invariants.
+
 **Status:** Phase-A Draft (`pipeline:rfc`, `semver:major`, `milestone:v0.1`) — requires human `/approve` from `kuncarous` after critic convergence.
 **Target Crate:** `crates/aion-ir` (shared schema consumed by `aion-verify`, `aion-codegen-cpu`, `aion-codegen-accel`, `aion-runtime`, `aion-mcp`).
 **Contracts:** Enforces Contracts 1, 2, 3, 5, 10, and 11 (`.aim` manifest). **Upstream:** `T07` (`docs/research/01_token_density_and_llguidance.md`).
@@ -43,7 +46,7 @@ Every top-level `.ain` node (7 declaration kinds below) MUST include:
 
 | Key | Type | Required | Contract / Notes |
 | :--- | :--- | :---: | :--- |
-| `lang_epoch` | `u32` (`>= 1`) | Yes | Schema version; unknown future epoch invokes `AutoUpgrade` (`T17`) |
+| `lang_epoch` | `u32` (`>= 1`) | Yes | Schema version; unknown/future epoch fails closed with `UNSUPPORTED_LANG_EPOCH` |
 | `k` | `NodeKind` | Yes | One of the 7 top-level primitives below |
 | `id` | `Ident` | Yes | `[a-zA-Z_][a-zA-Z0-9_.]*`, `<= 128` bytes, module-unique |
 | `intent` | `string` | Yes | Concise semantic summary (`<= 160` UTF-8 bytes) |
@@ -139,12 +142,12 @@ Before hashing, each partition map is encoded as **RFC 8949 Deterministic CBOR**
 
 | Hash Field | Tag | Included AST Fields (all absent keys omitted, not `null`) | Excluded Fields |
 | :--- | :---: | :--- | :--- |
-| `contract_hash` | `0xA1` | `lang_epoch`, `k`, `id`, `inputs`, `outputs`, `requires`, `ensures`, `effects`, `fp`, `abi`, `lib_id`, `semver`, `symbol`, `trampoline`, `fields`, `align`, `endian`, `tag_type`, `variants` (for `Enum`), `runtime_layout`, `trunc_bounds`, `model_hash`, `quant` | `body`, `variants` (for `FnNode`), `scalar_oracle`, `policy`, `intent`, `provenance`, cached hashes |
+| `contract_hash` | `0xA1` | `lang_epoch`, `k`, `id`, `inputs`, `outputs`, `requires`, `ensures`, `effects`, `fp`, `abi`, `lib_id`, `semver`, `symbol`, `trampoline`, `mxcsr_guard`, `vzeroupper`, `fields`, `align`, `endian`, `tag_type`, `variants` (for `Enum`), `runtime_layout`, `trunc_bounds`, `model_hash`, `quant` | `body`, `variants` (for `FnNode`), `scalar_oracle`, `policy`, `intent`, `provenance`, cached hashes |
 | `oracle_hash` | `0xA2` | `{"scalar_oracle": node.scalar_oracle}` (or `{}` when absent; mandatory whenever `FnNode.variants` is non-empty) | Everything else |
-| `body_hash` | `0xA3` | `{"body": node.body}` or `{"variants": sorted_map}` (plus `drop_fn`, `rtld`, `mxcsr_guard`, `vzeroupper` on `ExternCppNode` if behavior-affecting) | `contract` & `oracle` fields, `policy` |
+| `body_hash` | `0xA3` | `{"body": node.body}` or `{"variants": sorted_map}` (plus `drop_fn`, `rtld` on `ExternCppNode` if behavior-affecting) | `contract` & `oracle` fields, `policy` |
 | `policy_hash` | `0xA4` | `{"latency_budget_us"?, "padding"?, "policy"?}` (arena/ring/slab mode, `2MB` HugePages, `hwloc` pinning, prefetch, unroll `<=16`, residency/dispatch overrides) | `contract`, `oracle`, `body` |
 
-> **Advisory Metadata:** `intent` and `provenance` are tracked in the `.ain` audit log and JSONL diff stream, NOT inside `contract_hash` or `oracle_hash`, so clarifying doc text never invalidates `ESBMC` proof receipts. Proof receipts bind strictly to `BLAKE3-256(0xB1 || contract_hash || body_hash || verifier_version)` (Contract 6).
+> **Advisory Metadata:** `intent` and `provenance` are tracked in the `.ain` audit log and JSONL diff stream, NOT inside `contract_hash` or `oracle_hash`, so clarifying doc text never invalidates `ESBMC` proof receipts. Proof receipts bind strictly to `BLAKE3-256(0xB1 || contract_hash || body_hash || u32_le(fp_reassoc_max_ulp) || verifier_version)` (Contract 6).
 
 ### 5.3 Anti-Spec-Tampering Law (Contract 1)
 
@@ -216,4 +219,4 @@ effect: "\"arena.alloc\"" | "\"clock.read\"" | "\"device.dispatch\"" | "\"ffi.ex
 - **Deferred to `T17` (v0.5):** Exact `MiniModelNode` weight-binding metadata schema and `:lang-epoch` `AutoUpgrade` / `egglog` rewrite rules.
 - **Deferred to `RFC-004`:** S-Expr debug/diff projection grammar and `#line` source-map encoding.
 - **Deferred to `RFC-006` / `RFC-008`:** Detailed `.aim` `:extern-libs` Authenticode verification policy across Windows/POSIX and `dlmopen` namespace fallback rules.
-- **Open for `v0.1` Human Review:** Confirm whether `ExternCppNode` flags (`mxcsr_guard`, `vzeroupper`) belong in `body_hash` (current draft) or `contract_hash` if FPU environment guarantees are treated as caller-visible contract obligations.
+- **Resolved (`contract_hash` `0xA1`):** `ExternCppNode` flags `mxcsr_guard` and `vzeroupper` belong in `contract_hash` (`0xA1`), matching `SPEC-001`, `SPEC-002`, `RFC-003`, `RFC-006`, `RFC-008`, and `RFC-010`, because FPU/denormal and AVX transition guarantees are caller-visible contract obligations.

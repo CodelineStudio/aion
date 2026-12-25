@@ -202,7 +202,7 @@ lane_expr: pure_bin_expr | simd_select_expr | pure_call_expr | lit | ref  // no 
 - **Receipt Keys:** Tier-1 `BLAKE3-256(0xB1 || contract_hash || body_hash || u32_le(fp_reassoc_max_ulp) || verifier_version)` + transitive `tier_ceil`; Tier-2 `BLAKE3-256(0xB2 || contract_hash || oracle_hash || body_hash || verifier_version)`.
 
 ### 6.2 Contract 9 Diagnostics (`16` RFC-013 Codes + 5-Tool Normalizer, `<= 250 B`)
-*(Note: `RFC-005` is not yet authored in `docs/rfcs/`; all RFC-013 error paths bind normatively here.)* All **`16` RFC-013 codes** emit 5-field JSON `{error_code, node_id, violated_clause_idx, minimal_counterexample_inputs, suggested_ast_repair_op}` with **`encode_bytelit` ASCII-safe escaping + `<= 24 B` value clamping** (escape-boundary truncation, no raw control chars/quotes/bidi) and `SPEC-002` §6's **4-step trim** (drop `minimal_counterexample_inputs` -> `node_id[:16]` -> `op[:16]` -> `node_id[:8]` + drop `extra`). Live-verified max **`195 B <= 250 B`** (`/tmp/verify_rfc013.py`):
+*(Note: `docs/rfcs/RFC-005_mcp_roles_and_diagnostics.md` IS authored and `spec:green`; all RFC-013 error codes conform to Contract 9 / `RFC-005`.)* All **`16` RFC-013 codes** emit 5-field JSON `{error_code, node_id, violated_clause_idx, minimal_counterexample_inputs, suggested_ast_repair_op}` with **`encode_bytelit` ASCII-safe escaping + `<= 24 B` value clamping** (escape-boundary truncation, no raw control chars/quotes/bidi) and `SPEC-002` §6's **4-step trim** (drop `minimal_counterexample_inputs` -> `node_id[:16]` -> `op[:16]` -> `node_id[:8]` + drop `extra`). Live-verified max **`195 B <= 250 B`** (`/tmp/verify_rfc013.py`):
 
 | Error Code | Trigger | Default Repair Op | Live B |
 | :--- | :--- | :--- | :---: |

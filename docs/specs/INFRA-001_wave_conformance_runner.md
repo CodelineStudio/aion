@@ -1,6 +1,6 @@
 # INFRA-001: Container Conformance Wave Runner
 
-**Status:** Draft (`spec:review`) | **Milestone:** `v0.1.0` (scales through `v1.0.0`) | **SemVer:** `minor`
+**Status:** `spec:green` | **Milestone:** `v0.1.0` (scales through `v1.0.0`) | **SemVer:** `minor`
 **Governs:** `crates/aion-verify`, `crates/aion-codegen-cpu`, `crates/aion-codegen-accel`, `crates/aion-runtime`, CI/Wave orchestration
 **Enforces:** Master Contracts `1, 3, 5, 6, 7, 8, 9, 10, 11`
 
@@ -78,7 +78,7 @@ Every subprocess runs inside its own process group (`setsid`) wrapped by `/usr/b
 
 | Lane Profile | `--as` (Addr Space) | `--cpu` | Wall-Clock Cap | `--nofile` | `--core` | `--fsize` | Notes |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| `esbmc_node` | `8589934592` (`8 GiB`) | `1s` | `300ms` (Contract 6) | `128` | `0` | `64 MiB` | Deterministic seed; timeout demotes node to Tier-2 |
+| `esbmc_node` | `8589934592` (`8 GiB`) | `1s` | `300ms` symex+solve (Contract 6) | `128` | `0` | `64 MiB` | Two-stage (`--output-goto` cached outside cap; `--unwind 33` allowed for small constant loops); timeout demotes to Tier-2 |
 | `shadow_rustc` | `4294967296` (`4 GiB`) | `2s` | `1500ms` (med `~50ms`) | `256` | `0` | `64 MiB` | `rustc --emit=metadata --edition=2024` |
 | `fuzz_tier2` | `unlimited`† | `1s` | `250ms` | `64` | `0` | `32 MiB` | `>=100k` runs vs `:scalar-oracle`; zero `[[assume]]`; `ASan` RSS cap `4 GiB` |
 | `compile_link` | `8589934592` (`8 GiB`) | `30s` | `60s` (`mold <150ms`) | `1024` | `0` | `512 MiB` | Shared `/opt/aion-build/obj` cache |
@@ -91,10 +91,14 @@ Every subprocess runs inside its own process group (`setsid`) wrapped by `/usr/b
 
 †*ASan lanes (`fuzz_tier2`, `ffi_quarantine`):* On Linux x86_64, `ASan` reserves ~16–20 TiB of virtual shadow memory, so a `2–4 GiB` `--as` (`RLIMIT_AS`) cap fails immediately at process startup. These lanes omit the `2–4 GiB` `--as` cap and enforce physical memory bounds via cgroup `memory.max`, the runner's RSS watchdog (`4 GiB` for `fuzz_tier2`, `2 GiB` for `ffi_quarantine`), and `RLIMIT_DATA`/`ASAN_OPTIONS` (`hard_rss_limit_mb=4096` / `hard_rss_limit_mb=2048`).
 
-**Canonical `prlimit` invocation template:**
+**Canonical `prlimit` two-stage `ESBMC` invocation template:**
 ```bash
+# Stage 1: Frontend parse/typecheck -> GOTO binary (cached outside 300 ms cap)
+/usr/local/bin/esbmc --output-goto <capsule.goto> <capsule.c>
+# Stage 2: Symex + solve within 300 ms cap (--unwind 33 allowed for small constant loops)
 prlimit --as=8589934592 --cpu=1 --nofile=128 --core=0 --fsize=67108864 -- \
-  timeout -k 0.05s 0.30s /usr/local/bin/esbmc --unwind 16 --overflow-check ...
+  timeout -k 0.05s 0.30s /usr/local/bin/esbmc --binary <capsule.goto> \
+  --bitwuzla --floatbv --overflow-check --unsigned-overflow-check [--unwind 33]
 ```
 
 ---
@@ -177,7 +181,7 @@ Every wave touching `aion-runtime` or `ffi.external` nodes runs the `dll_gate_co
 
 ## 9. Security, Quarantine & Proof-Gate Enforcement (Contracts 6 & 10)
 
-- **No Tier-2 `[[assume]]` Leaks:** Static AST/IR scan (`rg` / token check on emitted C++23) fails the wave (`EXIT_UNPROVED_ASSUME = 41`) if any Tier-2 (`:fuzz-sanitized`) node emits `[[assume`, `__builtin_assume`, or `__restrict` without a valid Tier-1 `ESBMC` receipt matching `BLAKE3(contract_hash || body_hash || verifier_version)`.
+- **No Tier-2 `[[assume]]` Leaks:** Static AST/IR scan (`rg` / token check on emitted C++23) fails the wave (`EXIT_UNPROVED_ASSUME = 41`) if any Tier-2 (`:fuzz-sanitized`) node emits `[[assume`, `__builtin_assume`, or `__restrict` without a valid Tier-1 `ESBMC` receipt matching `BLAKE3-256(0xB1 || contract_hash || body_hash || u32_le(fp_reassoc_max_ulp) || verifier_version)`.
 - **Anti-Spec-Tampering Verification:** Stage `0` recomputes `contract_hash` and `oracle_hash` over canonical CBOR; any unapproved diff against the wave baseline aborts with `EXIT_SPEC_TAMPER = 42`.
 - **FFI Quarantine:** Nodes declaring `:effects [ffi.external]` execute under `ffi_quarantine` with `PROT_NONE` guard pages bracketing arena slabs and `ASAN_OPTIONS=detect_leaks=1:halt_on_error=1:quarantine_size_mb=64:hard_rss_limit_mb=2048`.
 - **Network & FS Isolation:** Test lanes inherit no network credentials and cannot write outside `/opt/aion-build/wave_<wave_id>/`.
@@ -233,7 +237,7 @@ aion-wave run \
 
 - `--fail-fast` aborts remaining independent DAG branches on the first hard failure.
 - `--with-bench` enables `libhwloc`-pinned wall-clock timings (excluded from deterministic CI pass/fail gates).
-- `--recheck-receipt <path>` skips any node whose cached `BLAKE3(contract_hash || body_hash || verifier_version || tool_version)` receipt is already `pass`.
+- `--recheck-receipt <path>` skips any node whose cached Tier-1 receipt key `BLAKE3-256(0xB1 || contract_hash || body_hash || u32_le(fp_reassoc_max_ulp) || verifier_version)` is already `pass` (matching `tool_version`).
 
 ---
 
