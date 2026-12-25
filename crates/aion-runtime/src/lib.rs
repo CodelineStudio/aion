@@ -156,6 +156,114 @@ pub fn epoch_arena_c_source() -> &'static str {
     include_str!("../c/aion_epoch_arena.c")
 }
 
+/// Embedded C17 header for the 8-byte lock-free flight recorder ring buffer.
+pub fn flight_recorder_h_source() -> &'static str {
+    include_str!("../c/aion_flight_recorder.h")
+}
+
+/// Embedded C17 source for the 8-byte lock-free flight recorder ring buffer.
+pub fn flight_recorder_c_source() -> &'static str {
+    include_str!("../c/aion_flight_recorder.c")
+}
+
+/// Fixed 8-byte execution telemetry record stored in the flight-recorder ring buffer.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct FlightRecord {
+    pub node_hash: u32,
+    pub cycle_delta: u16,
+    pub status: u16,
+}
+
+impl FlightRecord {
+    /// Encoded size of a [`FlightRecord`] in bytes.
+    pub const BYTE_SIZE: usize = 8;
+
+    /// Encode this record as 8 little-endian bytes (`node_hash`, `cycle_delta`, `status`).
+    pub fn to_bytes(self) -> [u8; 8] {
+        let nh = self.node_hash.to_le_bytes();
+        let cd = self.cycle_delta.to_le_bytes();
+        let st = self.status.to_le_bytes();
+        [nh[0], nh[1], nh[2], nh[3], cd[0], cd[1], st[0], st[1]]
+    }
+
+    /// Decode a record from 8 little-endian bytes (`node_hash`, `cycle_delta`, `status`).
+    pub fn from_bytes(bytes: [u8; 8]) -> Self {
+        let node_hash = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let cycle_delta = u16::from_le_bytes([bytes[4], bytes[5]]);
+        let status = u16::from_le_bytes([bytes[6], bytes[7]]);
+        Self {
+            node_hash,
+            cycle_delta,
+            status,
+        }
+    }
+}
+
+/// Safe power-of-two ring buffer recording the most recent [`FlightRecord`] entries.
+#[derive(Debug, Clone)]
+pub struct FlightRecorder {
+    buf: Vec<FlightRecord>,
+    mask: usize,
+    write_idx: u64,
+}
+
+impl FlightRecorder {
+    /// Create a new flight recorder with a non-zero power-of-two `capacity`.
+    pub fn new(capacity: usize) -> Result<Self, String> {
+        if !capacity.is_power_of_two() {
+            return Err(format!(
+                "flight recorder capacity must be a non-zero power of two, got {capacity}"
+            ));
+        }
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(capacity)
+            .map_err(|e| format!("flight recorder allocation failed: {e}"))?;
+        buf.resize(capacity, FlightRecord::default());
+        Ok(Self {
+            buf,
+            mask: capacity - 1,
+            write_idx: 0,
+        })
+    }
+
+    /// Append a record to the ring buffer, overwriting the oldest entry when full.
+    pub fn record(&mut self, rec: FlightRecord) {
+        let slot = (self.write_idx as usize) & self.mask;
+        self.buf[slot] = rec;
+        self.write_idx = self.write_idx.wrapping_add(1);
+    }
+
+    /// Number of valid records currently stored in the ring buffer (`<= capacity`).
+    pub fn len(&self) -> usize {
+        let cap = self.buf.len() as u64;
+        self.write_idx.min(cap) as usize
+    }
+
+    /// Returns `true` when no records have been written.
+    pub fn is_empty(&self) -> bool {
+        self.write_idx == 0
+    }
+
+    /// Total slot capacity of the ring buffer.
+    pub fn capacity(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// Return up to `max_count` most recent records in chronological (oldest-to-newest) order.
+    pub fn latest(&self, max_count: usize) -> Vec<FlightRecord> {
+        let avail = self.len() as u64;
+        let count = avail.min(max_count as u64) as usize;
+        let start = self.write_idx.wrapping_sub(count as u64);
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let slot = (start.wrapping_add(i as u64) as usize) & self.mask;
+            out.push(self.buf[slot]);
+        }
+        out
+    }
+}
+
 /// Safe 64-byte aligned bump allocator backed by `Vec<u8>` with O(1) bulk reset.
 #[derive(Debug, Clone)]
 pub struct EpochArena {
@@ -301,6 +409,89 @@ mod tests {
 
         // Oversized arena creation fails safely.
         assert!(EpochArena::new(usize::MAX).is_err());
+    }
+
+    #[test]
+    fn flight_recorder_layout_ring_order_and_c_sources() {
+        assert_eq!(std::mem::size_of::<FlightRecord>(), 8);
+        assert_eq!(FlightRecord::BYTE_SIZE, 8);
+        assert_eq!(std::mem::align_of::<FlightRecord>(), 4);
+
+        let rec = FlightRecord {
+            node_hash: 0x1234_5678,
+            cycle_delta: 0x9ABC,
+            status: 0xDEF0,
+        };
+        let bytes = rec.to_bytes();
+        assert_eq!(
+            bytes,
+            [0x78, 0x56, 0x34, 0x12, 0xBC, 0x9A, 0xF0, 0xDE]
+        );
+        assert_eq!(FlightRecord::from_bytes(bytes), rec);
+
+        // Reject invalid (non-power-of-two) and oversized capacities.
+        assert!(FlightRecorder::new(0).is_err());
+        assert!(FlightRecorder::new(3).is_err());
+        assert!(FlightRecorder::new(6).is_err());
+        assert!(FlightRecorder::new(1usize << 62).is_err());
+
+        let mut fr = FlightRecorder::new(4).expect("flight recorder init succeeds");
+        assert_eq!(fr.capacity(), 4);
+        assert_eq!(fr.len(), 0);
+        assert!(fr.is_empty());
+        assert!(fr.latest(4).is_empty());
+
+        let mk = |n: u32| FlightRecord {
+            node_hash: n,
+            cycle_delta: n as u16,
+            status: (n as u16).wrapping_mul(10),
+        };
+
+        // Pre-wrap order and clamping.
+        fr.record(mk(1));
+        fr.record(mk(2));
+        assert_eq!(fr.len(), 2);
+        assert!(!fr.is_empty());
+        assert_eq!(fr.latest(0), vec![]);
+        assert_eq!(fr.latest(1), vec![mk(2)]);
+        assert_eq!(fr.latest(4), vec![mk(1), mk(2)]);
+
+        // Fill and wrap past capacity, verifying oldest-to-newest order.
+        fr.record(mk(3));
+        fr.record(mk(4));
+        fr.record(mk(5));
+        fr.record(mk(6));
+        assert_eq!(fr.len(), 4);
+        assert_eq!(fr.capacity(), 4);
+        assert_eq!(fr.latest(2), vec![mk(5), mk(6)]);
+        assert_eq!(fr.latest(4), vec![mk(3), mk(4), mk(5), mk(6)]);
+        assert_eq!(fr.latest(10), vec![mk(3), mk(4), mk(5), mk(6)]);
+
+        // Embedded C header/source sanity checks.
+        let fh = flight_recorder_h_source();
+        let fc = flight_recorder_c_source();
+        assert!(fh.starts_with("// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception"));
+        assert!(fc.starts_with("// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception"));
+        assert!(fh.contains("AionFlightRecord"));
+        assert!(fh.contains("AionFlightRing"));
+        assert!(fh.contains("_Static_assert(sizeof(AionFlightRecord) == 8"));
+        assert!(fh.contains("aion_fr_init"));
+        assert!(fh.contains("aion_fr_record"));
+        assert!(fh.contains("aion_fr_count"));
+        assert!(fh.contains("aion_fr_read_latest"));
+        assert!(fc.contains("<stdatomic.h>"));
+        assert!(fc.contains("memory_order_relaxed"));
+        assert!(fc.contains("memory_order_release"));
+        assert!(fc.contains("memory_order_acquire"));
+        assert!(fc.contains("aion_fr_init"));
+        assert!(fc.contains("aion_fr_record"));
+        assert!(fc.contains("aion_fr_count"));
+        assert!(fc.contains("aion_fr_read_latest"));
+        assert!(!fc.contains("malloc("));
+        assert!(!fc.contains("calloc("));
+        assert!(!fc.contains("realloc("));
+        assert!(!fc.contains("aligned_alloc("));
+        assert!(!fc.contains("free("));
     }
 
     #[test]

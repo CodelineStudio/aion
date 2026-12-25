@@ -1159,7 +1159,8 @@ fn emit_fn_node(
                 }
             }
             CodegenTier::Tier2FuzzSanitized => {
-                let _ = writeln!(out, "    if (!({req_cpp})) __builtin_trap();");
+                let req_cond = strip_outer_parens(&req_cpp);
+                let _ = writeln!(out, "    if (!({req_cond})) __builtin_trap();");
             }
         }
     }
@@ -1204,7 +1205,8 @@ fn emit_fn_node(
                     }
                 }
                 CodegenTier::Tier2FuzzSanitized => {
-                    let _ = writeln!(out, "    if (!({ens_cpp})) __builtin_trap();");
+                    let ens_cond = strip_outer_parens(&ens_cpp);
+                    let _ = writeln!(out, "    if (!({ens_cond})) __builtin_trap();");
                 }
             }
         }
@@ -1332,7 +1334,8 @@ fn emit_stmt(
                     }
                 }
                 CodegenTier::Tier2FuzzSanitized => {
-                    let _ = writeln!(out, "{pad}if (!({cond_cpp})) __builtin_trap();");
+                    let cond_str = strip_outer_parens(&cond_cpp);
+                    let _ = writeln!(out, "{pad}if (!({cond_str})) __builtin_trap();");
                 }
             }
             Ok(())
@@ -1354,7 +1357,8 @@ fn emit_stmt(
             else_branch,
         } => {
             let cond_cpp = emit_expr(ctx, fn_id, tier, cond, env)?;
-            let _ = writeln!(out, "{pad}if ({cond_cpp}) {{");
+            let cond_str = strip_outer_parens(&cond_cpp);
+            let _ = writeln!(out, "{pad}if ({cond_str}) {{");
             emit_stmt(
                 ctx,
                 out,
@@ -1445,10 +1449,11 @@ fn emit_stmt(
                 WHILE_FUEL_CAP
             };
             let cond_cpp = emit_expr(ctx, fn_id, tier, cond, env)?;
+            let cond_str = strip_outer_parens(&cond_cpp);
             if tier == CodegenTier::Tier2FuzzSanitized {
                 let _ = writeln!(out, "{pad}std::uint32_t {fuel_name} = {fuel_val}u;");
             }
-            let _ = writeln!(out, "{pad}while ({cond_cpp}) {{");
+            let _ = writeln!(out, "{pad}while ({cond_str}) {{");
             if tier == CodegenTier::Tier2FuzzSanitized {
                 let _ = writeln!(
                     out,
@@ -1701,10 +1706,11 @@ fn emit_match_stmt(
             }
         } else {
             let cond_expr = conds.join(" && ");
+            let cond_str = strip_outer_parens(&cond_expr);
             if emitted_any {
-                let _ = writeln!(out, "{inner_pad}}} else if ({cond_expr}) {{");
+                let _ = writeln!(out, "{inner_pad}}} else if ({cond_str}) {{");
             } else {
-                let _ = writeln!(out, "{inner_pad}if ({cond_expr}) {{");
+                let _ = writeln!(out, "{inner_pad}if ({cond_str}) {{");
             }
         }
         emitted_any = true;
@@ -1966,10 +1972,11 @@ fn emit_expr(
                     }
                 } else {
                     let cond_expr = conds.join(" && ");
+                    let cond_str = strip_outer_parens(&cond_expr);
                     if opened_brace {
-                        let _ = write!(body_src, "}} else if ({cond_expr}) {{ ");
+                        let _ = write!(body_src, "}} else if ({cond_str}) {{ ");
                     } else {
-                        let _ = write!(body_src, "if ({cond_expr}) {{ ");
+                        let _ = write!(body_src, "if ({cond_str}) {{ ");
                     }
                     opened_brace = true;
                 }
@@ -2140,7 +2147,8 @@ fn emit_expr(
                     }
                 }
                 CodegenTier::Tier2FuzzSanitized => {
-                    Ok(format!("([&]() {{ if (!({cond_cpp})) __builtin_trap(); }}())"))
+                    let cond_str = strip_outer_parens(&cond_cpp);
+                    Ok(format!("([&]() {{ if (!({cond_str})) __builtin_trap(); }}())"))
                 }
             }
         }
@@ -2709,6 +2717,36 @@ fn cast_if_needed(expr_cpp: &str, from_cpp: Option<&str>, to_cpp: &str) -> Strin
     }
 }
 
+/// Strip redundant balanced outer parentheses from a C++ expression string.
+/// Leaves expressions like `(a) == (b)` untouched so inner operands are never mis-stripped.
+fn strip_outer_parens(s: &str) -> &str {
+    let mut cur = s.trim();
+    while cur.len() > 2 && cur.starts_with('(') && cur.ends_with(')') {
+        let inner = &cur[1..cur.len() - 1];
+        let mut depth: i32 = 0;
+        let mut balanced = true;
+        for ch in inner.chars() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth < 0 {
+                        balanced = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if balanced && depth == 0 {
+            cur = inner.trim();
+        } else {
+            break;
+        }
+    }
+    cur
+}
+
 fn is_wrapped_in_static_cast(expr_cpp: &str, to_cpp: &str) -> bool {
     let prefix = format!("static_cast<{to_cpp}>(");
     if !expr_cpp.starts_with(&prefix) || !expr_cpp.ends_with(')') {
@@ -2940,4 +2978,100 @@ fn escape_line_directive_path(src: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aion_ir::{LANG_EPOCH, Param, Provenance};
+
+    fn test_fn(id: &str, inputs: Vec<Param>, out_ty: Type, body: Expr) -> TopNode {
+        TopNode::Fn(FnNode {
+            lang_epoch: LANG_EPOCH,
+            id: id.to_owned(),
+            intent: format!("test {id}"),
+            provenance: Provenance {
+                author: "human".to_owned(),
+                epoch: LANG_EPOCH,
+                tool: "test".to_owned(),
+            },
+            effects: vec!["pure".to_owned()],
+            fp: "strict".to_owned(),
+            max_depth: None,
+            inputs,
+            output: Param {
+                name: "out".to_owned(),
+                ty: out_ty,
+            },
+            requires: vec![],
+            ensures: vec![],
+            scalar_oracle: None,
+            body,
+        })
+    }
+
+    #[test]
+    fn strip_outer_parens_respects_balance() {
+        assert_eq!(
+            strip_outer_parens("((lit_len) == (UINT32_C(15)))"),
+            "(lit_len) == (UINT32_C(15))"
+        );
+        assert_eq!(
+            strip_outer_parens("(((lit_len) == (UINT32_C(15))))"),
+            "(lit_len) == (UINT32_C(15))"
+        );
+        assert_eq!(strip_outer_parens("(a) == (b)"), "(a) == (b)");
+        assert_eq!(
+            strip_outer_parens("((a) == (b)) && ((c) == (d))"),
+            "((a) == (b)) && ((c) == (d))"
+        );
+        assert_eq!(strip_outer_parens("(a == b)"), "a == b");
+        assert_eq!(strip_outer_parens("(a)"), "a");
+        assert_eq!(strip_outer_parens("((a))"), "a");
+        assert_eq!(strip_outer_parens("()"), "()");
+        assert_eq!(strip_outer_parens("(a))"), "(a))");
+        assert_eq!(strip_outer_parens("  ( (x) < (y) )  "), "(x) < (y)");
+    }
+
+    #[test]
+    fn if_and_while_conditions_avoid_parentheses_equality() {
+        let eq_expr = Expr::ScalarAlu {
+            op: "eq".to_owned(),
+            ty: Type::Bool,
+            args: vec![
+                Expr::Ref("lit_len".to_owned()),
+                Expr::Lit(ScalarLit::U32(15)),
+            ],
+            overflow: None,
+            rounding: None,
+        };
+        let node = test_fn(
+            "cmp.eq_cond",
+            vec![Param {
+                name: "lit_len".to_owned(),
+                ty: Type::U32,
+            }],
+            Type::U32,
+            Expr::Seq {
+                stmts: vec![Expr::While {
+                    max_iters: 8,
+                    invariant: None,
+                    decreases: Box::new(Expr::Ref("lit_len".to_owned())),
+                    cond: Box::new(eq_expr.clone()),
+                    body: Box::new(Expr::Break),
+                }],
+                tail: Some(Box::new(Expr::If {
+                    cond: Box::new(eq_expr),
+                    then_branch: Box::new(Expr::Lit(ScalarLit::U32(1))),
+                    else_branch: Some(Box::new(Expr::Lit(ScalarLit::U32(0)))),
+                })),
+            },
+        );
+        let cpp = emit_cpp23_with_options(&[node], "cmp.aion", &CodegenOptions::default())
+            .expect("emit succeeds");
+        assert!(cpp.contains("if ((lit_len) == (UINT32_C(15))) {"));
+        assert!(cpp.contains("while ((lit_len) == (UINT32_C(15))) {"));
+        assert!(!cpp.contains("if (((lit_len) == (UINT32_C(15))))"));
+        assert!(!cpp.contains("while (((lit_len) == (UINT32_C(15))))"));
+    }
 }
