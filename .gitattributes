@@ -1,0 +1,15 @@
+# Enforce deterministic LF line endings across all platforms
+* text=auto eol=lf
+
+# Canonical AION content-addressed JSONL container formats
+# Configure diff driver locally with: git config diff.aion-jsonl.textconv "aion fmt --git-textconv"
+*.ain text diff=aion-jsonl
+*.aic text diff=aion-jsonl
+*.aim text diff=aion-jsonl
+
+# Binary artifacts
+*.spv binary
+*.ptx binary
+*.cubin binary
+*.wasm binary
+*.png binary

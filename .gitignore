@@ -1,0 +1,32 @@
+# Build artifacts & caches
+/target/
+/build/
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.so.*
+*.dll
+*.dylib
+*.pdb
+*.dSYM/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Local agent runtime state & credentials (never commit)
+.agents/state/
+*.token
+.env
+.env.*
+
+# Editor & OS junk
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
