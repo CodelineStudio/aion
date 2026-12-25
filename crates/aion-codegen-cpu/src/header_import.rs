@@ -10,14 +10,65 @@ use serde_json::Value;
 
 use crate::codegen_diag;
 
+const DEFAULT_IMPORT_EFFECT: &str = "ffi.external";
+const ALLOWED_IMPORT_EFFECTS: &[&str] = &[
+    "arena.alloc",
+    "clock.read",
+    "device.dispatch",
+    "ffi.external",
+    "io.fs",
+    "io.net",
+    "mem.arg_mut",
+    "pure",
+    "state.ephemeral",
+];
+
+fn normalize_import_effects(
+    node_id: &str,
+    effects: &[String],
+) -> Result<Vec<String>, AionDiagnostic> {
+    if effects.is_empty() {
+        return Ok(vec![DEFAULT_IMPORT_EFFECT.to_owned()]);
+    }
+    let mut normalized = Vec::with_capacity(effects.len());
+    for eff in effects {
+        let trimmed = eff.trim();
+        if trimmed.is_empty() || !ALLOWED_IMPORT_EFFECTS.contains(&trimmed) {
+            return Err(codegen_diag(
+                "INVALID_IMPORT_EFFECT",
+                node_id,
+                "use_closed_lattice_effect",
+            ));
+        }
+        normalized.push(trimmed.to_owned());
+    }
+    normalized.sort();
+    normalized.dedup();
+    if normalized.iter().any(|e| e == "pure") {
+        return Err(codegen_diag(
+            "INVALID_IMPORT_EFFECT",
+            node_id,
+            "remove_pure_from_effects",
+        ));
+    }
+    if !normalized.iter().any(|e| e == DEFAULT_IMPORT_EFFECT) {
+        normalized.push(DEFAULT_IMPORT_EFFECT.to_owned());
+        normalized.sort();
+    }
+    Ok(normalized)
+}
+
 /// Invoke `clang -Xclang -ast-dump=json -fsyntax-only` on `header_path` and import matching
-/// C function declarations into `ExternCppNode` stubs.
-pub fn import_c_header(
+/// C function declarations into `ExternCppNode` stubs with the provided validated `effects`.
+/// Passing an empty `effects` slice defaults to `["ffi.external"]`.
+pub fn import_c_header_with_effects(
     header_path: &Path,
     lib_id: &str,
     semver: &str,
+    effects: &[String],
 ) -> Result<Vec<TopNode>, AionDiagnostic> {
     let node_id = header_path.display().to_string();
+    let normalized_effects = normalize_import_effects(&node_id, effects)?;
     let output = Command::new("clang")
         .arg("-Xclang")
         .arg("-ast-dump=json")
@@ -49,17 +100,36 @@ pub fn import_c_header(
     })?;
 
     let header_filter = header_path.to_string_lossy();
-    parse_clang_ast_json(&json_text, &header_filter, lib_id, semver)
+    parse_clang_ast_json_with_effects(
+        &json_text,
+        &header_filter,
+        lib_id,
+        semver,
+        &normalized_effects,
+    )
+}
+
+/// Invoke `clang -Xclang -ast-dump=json -fsyntax-only` on `header_path` and import matching
+/// C function declarations into `ExternCppNode` stubs defaulting to `["ffi.external"]`.
+pub fn import_c_header(
+    header_path: &Path,
+    lib_id: &str,
+    semver: &str,
+) -> Result<Vec<TopNode>, AionDiagnostic> {
+    import_c_header_with_effects(header_path, lib_id, semver, &[])
 }
 
 /// Parse Clang `-Xclang -ast-dump=json -fsyntax-only` output and emit `ExternCppNode` stubs for
-/// non-variadic, supported-type `FunctionDecl` entries matching `header_filter`.
-pub fn parse_clang_ast_json(
+/// non-variadic, supported-type `FunctionDecl` entries matching `header_filter` with validated
+/// `effects` (defaulting to `["ffi.external"]` when empty).
+pub fn parse_clang_ast_json_with_effects(
     json_text: &str,
     header_filter: &str,
     lib_id: &str,
     semver: &str,
+    effects: &[String],
 ) -> Result<Vec<TopNode>, AionDiagnostic> {
+    let normalized_effects = normalize_import_effects(lib_id, effects)?;
     let root: Value = serde_json::from_str(json_text).map_err(|_| {
         codegen_diag(
             "INVALID_CLANG_AST_JSON",
@@ -78,6 +148,7 @@ pub fn parse_clang_ast_json(
             header_filter,
             lib_id,
             semver,
+            &normalized_effects,
             &mut current_file,
             &mut seen_symbols,
             &mut nodes,
@@ -87,11 +158,24 @@ pub fn parse_clang_ast_json(
     Ok(nodes)
 }
 
+/// Parse Clang `-Xclang -ast-dump=json -fsyntax-only` output and emit `ExternCppNode` stubs for
+/// non-variadic, supported-type `FunctionDecl` entries matching `header_filter`.
+pub fn parse_clang_ast_json(
+    json_text: &str,
+    header_filter: &str,
+    lib_id: &str,
+    semver: &str,
+) -> Result<Vec<TopNode>, AionDiagnostic> {
+    parse_clang_ast_json_with_effects(json_text, header_filter, lib_id, semver, &[])
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_decls(
     decls: &[Value],
     header_filter: &str,
     lib_id: &str,
     semver: &str,
+    effects: &[String],
     current_file: &mut Option<String>,
     seen_symbols: &mut BTreeSet<String>,
     out: &mut Vec<TopNode>,
@@ -112,6 +196,7 @@ fn collect_decls(
                     header_filter,
                     lib_id,
                     semver,
+                    effects,
                     current_file,
                     seen_symbols,
                     out,
@@ -131,7 +216,7 @@ fn collect_decls(
             continue;
         }
 
-        if let Some(node) = import_function_decl(decl, lib_id, semver, seen_symbols) {
+        if let Some(node) = import_function_decl(decl, lib_id, semver, effects, seen_symbols) {
             out.push(TopNode::ExternCpp(node));
         }
     }
@@ -182,6 +267,7 @@ fn import_function_decl(
     decl: &Value,
     lib_id: &str,
     semver: &str,
+    effects: &[String],
     seen_symbols: &mut BTreeSet<String>,
 ) -> Option<ExternCppNode> {
     if decl
@@ -255,7 +341,7 @@ fn import_function_decl(
             epoch: LANG_EPOCH,
             tool: "aion.header_import".to_owned(),
         },
-        effects: vec!["ffi.external".to_owned()],
+        effects: effects.to_vec(),
         abi: "AionAbiV1".to_owned(),
         lib_id: lib_id.to_owned(),
         semver: semver.to_owned(),
@@ -844,5 +930,88 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn custom_effects_propagate_and_validate() {
+        let custom = vec!["io.fs".to_owned()];
+        let nodes = parse_clang_ast_json_with_effects(
+            SAMPLE_CLANG_AST_JSON,
+            "dsp_api.h",
+            "dsp",
+            "^1.0.0",
+            &custom,
+        )
+        .expect("custom effect parses");
+        assert!(!nodes.is_empty());
+        for node in &nodes {
+            let TopNode::ExternCpp(ext) = node else {
+                panic!("expected ExternCpp node");
+            };
+            assert_eq!(
+                ext.effects,
+                vec!["ffi.external".to_owned(), "io.fs".to_owned()]
+            );
+        }
+
+        let multi = vec![
+            "io.fs".to_owned(),
+            "ffi.external".to_owned(),
+            "io.fs".to_owned(),
+        ];
+        let deduped = parse_clang_ast_json_with_effects(
+            SAMPLE_CLANG_AST_JSON,
+            "dsp_api.h",
+            "dsp",
+            "^1.0.0",
+            &multi,
+        )
+        .expect("multiple effects normalize");
+        let TopNode::ExternCpp(first) = &deduped[0] else {
+            panic!("expected ExternCpp node");
+        };
+        assert_eq!(
+            first.effects,
+            vec!["ffi.external".to_owned(), "io.fs".to_owned()]
+        );
+
+        let err_unknown = parse_clang_ast_json_with_effects(
+            SAMPLE_CLANG_AST_JSON,
+            "dsp_api.h",
+            "dsp",
+            "^1.0.0",
+            &["bogus.cap".to_owned()],
+        )
+        .unwrap_err();
+        assert_eq!(err_unknown.error_code, "INVALID_IMPORT_EFFECT");
+
+        let err_empty = parse_clang_ast_json_with_effects(
+            SAMPLE_CLANG_AST_JSON,
+            "dsp_api.h",
+            "dsp",
+            "^1.0.0",
+            &["".to_owned()],
+        )
+        .unwrap_err();
+        assert_eq!(err_empty.error_code, "INVALID_IMPORT_EFFECT");
+
+        let err_pure_mix = parse_clang_ast_json_with_effects(
+            SAMPLE_CLANG_AST_JSON,
+            "dsp_api.h",
+            "dsp",
+            "^1.0.0",
+            &["pure".to_owned(), "io.fs".to_owned()],
+        )
+        .unwrap_err();
+        assert_eq!(err_pure_mix.error_code, "INVALID_IMPORT_EFFECT");
+
+        let err_cli = import_c_header_with_effects(
+            Path::new("/nonexistent.h"),
+            "dsp",
+            "^1.0.0",
+            &["invalid.effect".to_owned()],
+        )
+        .unwrap_err();
+        assert_eq!(err_cli.error_code, "INVALID_IMPORT_EFFECT");
     }
 }
