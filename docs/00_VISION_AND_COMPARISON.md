@@ -1,6 +1,6 @@
 # AION — Vision, First Principles & Competitive Analysis
 
-**License:** `Apache-2.0 WITH LLVM-exception` | **Status:** Macro-Phase A (`SPEC_CONVERGENCE`)
+**License:** `Apache-2.0 WITH LLVM-exception` | **Status:** Macro-Phase A Complete (`RFC-011` baseline: `C1t_cc` braced `.aion` + `B2-obj` MCP + `.aib` `Tuple-CBOR` + `ByteLit`; `11` top-level kinds, `28` expr/atom tags, `top_keys=58`)
 
 ## 1. The Foundational Paradigm Shift
 

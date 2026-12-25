@@ -52,7 +52,7 @@ At startup (Contract 7 `<=2ms` boot gate, hardware-signature cached), `aion-runt
 | `load_isolation` | `LoadIsolation` | Yes | `"local_now" \| "dlmopen_ns" \| "win_restricted_search" \| "win_restricted_search_user_dirs"` |
 | `sha256` | `HexBytes32` | Cond | Mandatory in release/signed policy; optional in dev builds |
 | `authenticode_required` | `jbool` | No | Default `false`; mandatory `true` under HVCI/WDAC signed-only profiles |
-| `fallback_local_now` | `jbool` | No | Default `false`; opt-in `dlmopen` exhaustion fallback to `RTLD_LOCAL\|RTLD_NOW` (`0xA3` loader opt; excluded from `0xFC`). *Cross-doc sync: add to `SPEC-001` §10, `RFC-010` §2.2, `RFC-011` `B2-obj` schema.* |
+| `fallback_local_now` | `jbool` | No | Default `false`; opt-in `dlmopen` exhaustion fallback to `RTLD_LOCAL\|RTLD_NOW` (`0xA3` loader opt; excluded from `0xFC`). *(Synced in `00_MASTER_CONTRACTS`, `SPEC-001`, `RFC-010`, `RFC-011`.)* |
 | `fallback_target` | `VariantTarget` | No | Portable AION fallback if all tiers of `lib_id` fail gate |
 
 **Tier Selection:** Group by `lib_id`; walk ascending `tier` (`0..255`): (1) open via `SafeRelPath` + verify size/uid/integrity (§2.2); (2) load under `load_isolation` (§4.1); (3) resolve all `required_symbols` per-handle; (4) for AION capsules, run `aion_capsule_handshake_v1` (§3.2). First passing tier binds into an immutable `ExternVTable`. If all tiers fail and `fallback_target` is unset, boot fails closed (`EXT_LIB_LOAD_FAILED`).

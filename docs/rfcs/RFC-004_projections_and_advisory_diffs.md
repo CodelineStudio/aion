@@ -57,7 +57,7 @@
 | `MigrateDecl` | `extern "C" AionStatus aion_migrate_<id>(const S*, uint64_t, D*, uint64_t dst_cap, uint64_t* out_len, AionDropFn* out_drop, void** out_ctx[, E*])` | Safe mirror checking `0xB1`/`0xB2` gate & `from_epoch < epoch` + `ForeignOwned`/cap bounds | `0xA1`+`0xA3`; sized `AbiType` only |
 | `Handle<T>` | `struct alignas(8) Handle_T { uint32_t index, generation; };` | `#[repr(C, align(8))] pub struct Handle<T> { ... }` | `8 B`, align `8` |
 | `Batch<S, N>` | `struct alignas(W) Tile { T0 f0[L]; ... Tm fm[L]; };` *(SVE2: runtime `V_t`)* | `#[repr(C, align(W))] pub struct Tile { ... }` | `AoSoA-16/8/4/V`, `SoA-32/64` |
-| `Let` / `rebind` | `const T x = v;` (`mut`: `T x = v;`); `rebind` → fresh SSA `x__r1` | `let x: T = v;` (`rebind` → fresh SSA, no shadow) | `0xA3`; `ILLEGAL_REBIND` |
+| `Let` / `rebind` | `const T x = v;` (`mut`: `T x = v;`); `rebind` → fresh SSA `__rb_<x>_<k>` (`SPEC-DIFF-LIFT`) | `let x: T = v;` (`rebind` → fresh SSA, no shadow) | `0xA3`; `ILLEGAL_REBIND` |
 | `SetMut` (`@order`) | Explicit `field_index` (`t.f[i]`) vs `index_field` (`t[i].f`) + bounds check | Checked disjoint `SliceMut` / field write | `0xA3`; `mem.arg_mut` |
 | `Match` | **`if`/`else if`/`else` chain** (never C++ `switch`!) | Exhaustive `match` (no catch-all hiding missing arm) | `0xA3`; `RFC-011` §3.1 |
 | `ForRange` | Counted loop, checked step/`unroll<=16`, direction-aware `@decreases` | `for` / `while` w/ checked arithmetic | `0xA3`; `unroll <= 16` |

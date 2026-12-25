@@ -12,7 +12,7 @@
 
 This spec closes the `RFC-005` §7.6 child card by defining the normative SQLite WAL/FTS5 schema, closed bit encodings, deterministic ranking weights, crash-safe LRU eviction, and multi-target `.aib` index snapshot/migration rules for the local Verified Idiom DB.
 
-1. **Additive `semver:minor` Boundary (`SPEC-002` §1):** Preserves `RFC-005`'s `0xF5` `idiom_record_hash` preimage, `query_idioms`/`approve_idiom` envelopes, and `RFC-011`'s frozen `11` node `k` / `28` expr tags / `57` top-level keys unchanged. Adds disjoint domain tag **`0xFD`** (`idiom_index_hash`, §5.1) — clear of `0xA1..0xFB` and `RFC-008`'s `0xFC`.
+1. **Additive `semver:minor` Boundary (`SPEC-002` §1):** Preserves `RFC-005`'s `0xF5` `idiom_record_hash` preimage, `query_idioms`/`approve_idiom` envelopes, and `RFC-011`'s frozen `11` node `k` / `28` expr tags / `58` top-level keys (`RFC-013`) unchanged. Adds disjoint domain tag **`0xFD`** (`idiom_index_hash`, §5.1) — clear of `0xA1..0xFB` and `RFC-008`'s `0xFC`.
 2. **On-Disk Layout (Excluded from Canonical `.aion` Git Tree):**
    - `<idiom_root>/` (`0700`, uid-owned): contains `idioms.sqlite` (`0600`), `-wal`/`-shm` (`0600`), and `idioms/<idiom_id>.aib` (`0600`, canonical `Tuple-CBOR` per `RFC-011` §2.2.6, or `AIBL` v1 for large LUTs per `#39` — always `<= 64 MiB`).
    - **Zero External Services:** No network sockets, vector DBs, or remote embedding models.
