@@ -38,7 +38,7 @@
 | `#30` | 30 | `docs/rfcs/RFC-012_const_tables_and_unit_newtypes.md` | rfc | major | awaiting:/approve |
 | `#31` | 31 | `docs/rfcs/RFC-013_control_flow_return_try_and_loop_proofs.md` | rfc | major | awaiting:/approve |
 | `#32` | 32 | `docs/rfcs/RFC-014_boot_gate_route_transcode_and_migrate.md` | rfc | major | awaiting:/approve |
-| `#33` | 33 | `docs/specs/SPEC-RING-DMA-ABI.md` | spec | minor | pending |
+| `#33` | 33 | `docs/specs/SPEC-RING-DMA-ABI.md` | spec | minor | spec:green |
 | `#34` | 34 | `docs/specs/SPEC-HYBRID-REPLAY-TAPE.md` | spec | minor | spec:green |
 | `#35` | 35 | `docs/specs/SPEC-FLIGHT-RECORDER.md` | spec | minor | pending |
 | `#37` | 37 | `docs/specs/SPEC-DIFF-LIFT.md` | spec | minor | pending |
