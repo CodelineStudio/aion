@@ -336,8 +336,10 @@ fn map_c_type(raw: &str, allow_void: bool) -> Option<Type> {
             }
         }
         let pointee = pointee_tokens.join(" ");
-        // Idiomatic C byte buffers: `const char *` -> `Slice<u8>`, `char *` -> `SliceMut<u8>`.
-        let elem = if pointee == "char" {
+        // Idiomatic C byte buffers: `const char *` -> `Slice<u8>`, `char *` -> `SliceMut<u8>`,
+        // and for parameters (`!allow_void`), `const void *` -> `Slice<u8>`, `void *` -> `SliceMut<u8>`.
+        // Keep `void *` / `const void *` return types skipped for safety.
+        let elem = if pointee == "char" || (pointee == "void" && !allow_void) {
             Type::U8
         } else {
             map_c_scalar_type(&pointee)?
@@ -689,6 +691,154 @@ mod tests {
                 Type::U64,
                 Type::I64,
                 Type::I64,
+                Type::Slice {
+                    elem: Box::new(Type::U8),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn imports_zstd_style_void_buffer_params() {
+        let json = r#"{
+  "kind": "TranslationUnitDecl",
+  "inner": [
+    {
+      "kind": "FunctionDecl",
+      "loc": { "file": "/usr/include/zstd.h", "line": 155 },
+      "name": "ZSTD_compress",
+      "type": { "qualType": "size_t (void *, size_t, const void *, size_t, int)" },
+      "inner": [
+        { "kind": "ParmVarDecl", "name": "dst", "type": { "qualType": "void *" } },
+        { "kind": "ParmVarDecl", "name": "dstCapacity", "type": { "qualType": "size_t" } },
+        { "kind": "ParmVarDecl", "name": "src", "type": { "qualType": "const void *" } },
+        { "kind": "ParmVarDecl", "name": "srcSize", "type": { "qualType": "size_t" } },
+        { "kind": "ParmVarDecl", "name": "compressionLevel", "type": { "qualType": "int" } }
+      ]
+    },
+    {
+      "kind": "FunctionDecl",
+      "loc": { "line": 165 },
+      "name": "ZSTD_decompress",
+      "type": { "qualType": "size_t (void *, size_t, const void *, size_t)" },
+      "inner": [
+        { "kind": "ParmVarDecl", "name": "dst", "type": { "qualType": "void *" } },
+        { "kind": "ParmVarDecl", "name": "dstCapacity", "type": { "qualType": "size_t" } },
+        { "kind": "ParmVarDecl", "name": "src", "type": { "qualType": "const void *" } },
+        { "kind": "ParmVarDecl", "name": "compressedSize", "type": { "qualType": "size_t" } }
+      ]
+    },
+    {
+      "kind": "FunctionDecl",
+      "loc": { "line": 175 },
+      "name": "void_buf_restrict",
+      "type": { "qualType": "size_t (void * restrict, const void * __restrict, const void * __restrict__)" },
+      "inner": [
+        { "kind": "ParmVarDecl", "name": "dst", "type": { "qualType": "void * restrict" } },
+        { "kind": "ParmVarDecl", "name": "src_a", "type": { "qualType": "const void * __restrict" } },
+        { "kind": "ParmVarDecl", "name": "src_b", "type": { "qualType": "const void * __restrict__" } }
+      ]
+    },
+    {
+      "kind": "FunctionDecl",
+      "loc": { "line": 185 },
+      "name": "alloc_raw",
+      "type": { "qualType": "void *(size_t)" },
+      "inner": [
+        { "kind": "ParmVarDecl", "name": "n", "type": { "qualType": "size_t" } }
+      ]
+    },
+    {
+      "kind": "FunctionDecl",
+      "loc": { "line": 190 },
+      "name": "peek_raw",
+      "type": { "qualType": "const void *(size_t)" },
+      "inner": [
+        { "kind": "ParmVarDecl", "name": "n", "type": { "qualType": "size_t" } }
+      ]
+    },
+    {
+      "kind": "FunctionDecl",
+      "loc": { "line": 195 },
+      "name": "take_out_ptr",
+      "type": { "qualType": "int (void **)" },
+      "inner": [
+        { "kind": "ParmVarDecl", "name": "out", "type": { "qualType": "void **" } }
+      ]
+    }
+  ]
+}"#;
+        let nodes = parse_clang_ast_json(json, "zstd.h", "zstd", "^1.5.0")
+            .expect("zstd AST JSON parses");
+        assert_eq!(nodes.len(), 3);
+
+        let TopNode::ExternCpp(compress) = &nodes[0] else {
+            panic!("expected ExternCpp node");
+        };
+        assert_eq!(compress.id, "zstd.ZSTD_compress");
+        assert_eq!(compress.symbol, "ZSTD_compress");
+        assert_eq!(compress.output.ty, Type::U64);
+        assert_eq!(
+            compress
+                .inputs
+                .iter()
+                .map(|p| p.ty.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                Type::SliceMut {
+                    elem: Box::new(Type::U8),
+                },
+                Type::U64,
+                Type::Slice {
+                    elem: Box::new(Type::U8),
+                },
+                Type::U64,
+                Type::I32,
+            ]
+        );
+
+        let TopNode::ExternCpp(decompress) = &nodes[1] else {
+            panic!("expected ExternCpp node");
+        };
+        assert_eq!(decompress.id, "zstd.ZSTD_decompress");
+        assert_eq!(decompress.symbol, "ZSTD_decompress");
+        assert_eq!(decompress.output.ty, Type::U64);
+        assert_eq!(
+            decompress
+                .inputs
+                .iter()
+                .map(|p| p.ty.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                Type::SliceMut {
+                    elem: Box::new(Type::U8),
+                },
+                Type::U64,
+                Type::Slice {
+                    elem: Box::new(Type::U8),
+                },
+                Type::U64,
+            ]
+        );
+
+        let TopNode::ExternCpp(restricted) = &nodes[2] else {
+            panic!("expected ExternCpp node");
+        };
+        assert_eq!(restricted.symbol, "void_buf_restrict");
+        assert_eq!(restricted.output.ty, Type::U64);
+        assert_eq!(
+            restricted
+                .inputs
+                .iter()
+                .map(|p| p.ty.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                Type::SliceMut {
+                    elem: Box::new(Type::U8),
+                },
+                Type::Slice {
+                    elem: Box::new(Type::U8),
+                },
                 Type::Slice {
                     elem: Box::new(Type::U8),
                 },
