@@ -2,6 +2,7 @@
 //! `aion-codegen-cpu`: Deterministic C++23 & Rust 2024 emitters and `clang++ 23` + `mold` builder.
 
 mod cpp;
+mod header_import;
 mod rust_emit;
 
 use std::collections::BTreeMap;
@@ -14,6 +15,7 @@ pub use cpp::{
     IsaDylibArtifact, IsaDylibManifest, build_isa_dylibs, build_native_executable_with_options,
     emit_cpp23_with_options,
 };
+pub use header_import::*;
 pub use rust_emit::emit_rust;
 
 /// Codegen safety/optimization tier derived from `aion-verify` receipts.
