@@ -247,7 +247,9 @@ async def converge_phase_a_card(client: VikunjaClient, manifest: dict, card: dic
         f"- Keep `{doc_rel}` crisp, rigorous, engineering-grade, and `<= 285` lines (strictly `<= 300` lines; zero giant code walls).\n"
         f"- For `pipeline:research` tasks (`T07`, `T08`): ACTUALLY RUN real micro-benchmarks in `/opt/aion-venv/bin/python3` "
         f"(`llguidance`, `cbor2`, `blake3`) or `esbmc` + `prlimit` in `/tmp` and record real measured numbers from this container!\n"
-        f"- Enforce all 11 Master Contracts (especially Contract 11: startup gate dynamic library discovery & Windows/POSIX multi-version/CRT isolation) "
+        f"- Enforce all 11 Master Contracts AND the approved `RFC-011` (`docs/rfcs/RFC-011_c1t_cc_codec_and_safety_syntax.md`) baseline "
+        f"(`C1t_cc` pretty-canonical braced `.aion`, `B2-obj` MCP `json_schema` + post-parse string check, `Tuple-CBOR` `.aib`, `ByteLit`, "
+        f"hybrid explicit `return`, `?`, `break`/`continue` banned in `for_lanes`, Contract 11 cross-DLL isolation) "
         f"and WSL2 silicon constraints (`AION_CUDA_TEST_MEM_CAP_MB=1536`, `llvm-mca -mcpu=znver4`, `spirv-val`, `nvcc -ccbin /usr/bin/g++-13 -arch=sm_120`).\n"
         f"- If an underspecified subsystem would bloat the doc past 300 lines, emit it in `spawn_child_cards` instead of inline hacking.\n"
         f"- When done, ALWAYS call your `finish` tool with the required JSON result.\n"
@@ -614,7 +616,7 @@ async def main_workflow(scope):
 
 
 try:
-    result = await with_budget(main_workflow, max_seconds=MAX_SECONDS, max_agents=40)
+    result = await with_budget(main_workflow, max_seconds=MAX_SECONDS, max_agents=90)
 except BudgetExceeded as exc:
     log("Workflow stopped cleanly by budget:", exc)
     result = {"budget_exceeded": str(exc)}
