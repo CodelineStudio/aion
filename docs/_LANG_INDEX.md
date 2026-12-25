@@ -52,7 +52,7 @@
 | `#45` | 45 | `docs/specs/SPEC-BOOT-PROBE-CALIB.md` | spec | minor | spec:green |
 | `#46` | 46 | `docs/specs/SPEC-CPP-SHIM-GEN.md` | spec | minor | spec:green |
 | `#48` | 48 | `docs/specs/SPEC-EGGLOG-RULESET.md` | spec | minor | spec:green |
-| `#49` | 49 | `docs/specs/SPEC-MINI-MODEL-IREE.md` | spec | minor | pending |
+| `#49` | 49 | `docs/specs/SPEC-MINI-MODEL-IREE.md` | spec | minor | spec:green |
 | `#50` | 50 | `docs/specs/SPEC-LIVE-SWAP-SHADOW.md` | spec | minor | pending |
 
 ## Milestone Epics
