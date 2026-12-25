@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+[workspace]
+resolver = "3"
+members = [
+    "crates/aion-ir",
+    "crates/aion-verify",
+    "crates/aion-codegen-cpu",
+    "crates/aion-codegen-accel",
+    "crates/aion-runtime",
+    "crates/aion-mcp",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0 WITH LLVM-exception"
+repository = "https://github.com/CodelineStudio/aion"
+authors = ["Codeline Studio <isaias.b@codeline.studio>"]
+
+[workspace.dependencies]
+blake3 = "1.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+aion-ir = { path = "crates/aion-ir" }
+aion-verify = { path = "crates/aion-verify" }
+aion-codegen-cpu = { path = "crates/aion-codegen-cpu" }
+aion-codegen-accel = { path = "crates/aion-codegen-accel" }
+aion-runtime = { path = "crates/aion-runtime" }
