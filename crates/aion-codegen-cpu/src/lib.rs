@@ -38,6 +38,8 @@ pub struct CodegenOptions {
     pub default_tier: CodegenTier,
     /// Per-node tier overrides keyed by canonical Aion node ID.
     pub node_tiers: BTreeMap<String, CodegenTier>,
+    /// Canonical Aion node IDs whose static slice bounds have been proved by `aion-verify`.
+    pub bounds_proved_nodes: std::collections::BTreeSet<String>,
 }
 
 impl Default for CodegenOptions {
@@ -47,6 +49,7 @@ impl Default for CodegenOptions {
             march: None,
             default_tier: CodegenTier::Tier2FuzzSanitized,
             node_tiers: BTreeMap::new(),
+            bounds_proved_nodes: std::collections::BTreeSet::new(),
         }
     }
 }
@@ -589,15 +592,31 @@ mod tests {
         assert!(cpp_t2.contains("index_get<true>"));
         assert!(cpp_t2.contains("if (__returning) break;"));
 
-        // Tier 1: emits [[assume]], __builtin_unreachable, unchecked index_get<false>
+        // Tier 1 WITHOUT bounds_proved_nodes: emits [[assume]], __builtin_unreachable,
+        // but MUST keep bounds checks ON (index_get<true>)!
         let mut opts_t1 = CodegenOptions::default();
         opts_t1.default_tier = CodegenTier::Tier1SmtProved;
         let cpp_t1 = emit_cpp23_with_options(&nodes, "tier.aion", &opts_t1).unwrap();
         assert!(cpp_t1.contains("[[assume("));
         assert!(cpp_t1.contains("__builtin_unreachable()"));
-        assert!(cpp_t1.contains("index_get<false>"));
+        assert!(cpp_t1.contains("index_get<true>"));
+        assert!(!cpp_t1.contains("index_get<false>"));
         assert!(cpp_t1.contains("__restrict"));
         assert!(!cpp_t1.contains("__fuel"));
+
+        // Tier 1 WITH fn_id in bounds_proved_nodes: emits unchecked index_get<false>
+        let mut opts_t1_proved = CodegenOptions::default();
+        opts_t1_proved.default_tier = CodegenTier::Tier1SmtProved;
+        opts_t1_proved
+            .bounds_proved_nodes
+            .insert("tier.check".to_owned());
+        let cpp_t1_proved = emit_cpp23_with_options(&nodes, "tier.aion", &opts_t1_proved).unwrap();
+        assert!(cpp_t1_proved.contains("[[assume("));
+        assert!(cpp_t1_proved.contains("__builtin_unreachable()"));
+        assert!(cpp_t1_proved.contains("index_get<false>"));
+        assert!(!cpp_t1_proved.contains("index_get<true>"));
+        assert!(cpp_t1_proved.contains("__restrict"));
+        assert!(!cpp_t1_proved.contains("__fuel"));
 
         // Rust Tier 2: ZERO unsafe, ZERO unreachable_unchecked, keeps assert + __fuel
         let rs_t2 = emit_rust(&nodes, "tier.aion", &opts_t2).unwrap();
@@ -840,13 +859,26 @@ mod tests {
         assert!(cpp_t2.contains("aion_rt::vabs("));
         assert!(cpp_t2.contains("aion_rt::vreduce_add("));
 
+        // Tier 1 without bounds_proved_nodes keeps vload<true> / vstore<true>.
         let mut opts_t1 = CodegenOptions::default();
         opts_t1.default_tier = CodegenTier::Tier1SmtProved;
         let cpp_t1 = emit_cpp23_with_options(&nodes, "simd.aion", &opts_t1).unwrap();
-        assert!(cpp_t1.contains("aion_rt::vload<false, 16>"));
-        assert!(cpp_t1.contains("aion_rt::vstore<false>"));
-        assert!(!cpp_t1.contains("aion_rt::vload<true"));
-        assert!(!cpp_t1.contains("aion_rt::vstore<true"));
+        assert!(cpp_t1.contains("aion_rt::vload<true, 16>"));
+        assert!(cpp_t1.contains("aion_rt::vstore<true>"));
+        assert!(!cpp_t1.contains("aion_rt::vload<false"));
+        assert!(!cpp_t1.contains("aion_rt::vstore<false"));
+
+        // Tier 1 WITH bounds_proved_nodes emits unchecked vload<false> / vstore<false>.
+        let mut opts_t1_proved = CodegenOptions::default();
+        opts_t1_proved.default_tier = CodegenTier::Tier1SmtProved;
+        opts_t1_proved
+            .bounds_proved_nodes
+            .insert("simd.fma_reduce".to_owned());
+        let cpp_t1_proved = emit_cpp23_with_options(&nodes, "simd.aion", &opts_t1_proved).unwrap();
+        assert!(cpp_t1_proved.contains("aion_rt::vload<false, 16>"));
+        assert!(cpp_t1_proved.contains("aion_rt::vstore<false>"));
+        assert!(!cpp_t1_proved.contains("aion_rt::vload<true"));
+        assert!(!cpp_t1_proved.contains("aion_rt::vstore<true"));
 
         let rs_t2 = emit_rust(&nodes, "simd.aion", &opts_t2).unwrap();
         assert!(!rs_t2.contains("unsafe"));

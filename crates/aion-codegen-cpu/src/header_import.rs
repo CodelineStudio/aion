@@ -330,12 +330,18 @@ fn map_c_type(raw: &str, allow_void: bool) -> Option<Type> {
         for tok in before.split_whitespace() {
             match tok {
                 "const" => is_const = true,
+                "restrict" | "__restrict" | "__restrict__" => {}
                 "volatile" => return None,
                 other => pointee_tokens.push(other),
             }
         }
         let pointee = pointee_tokens.join(" ");
-        let elem = map_c_scalar_type(&pointee)?;
+        // Idiomatic C byte buffers: `const char *` -> `Slice<u8>`, `char *` -> `SliceMut<u8>`.
+        let elem = if pointee == "char" {
+            Type::U8
+        } else {
+            map_c_scalar_type(&pointee)?
+        };
         return if is_const {
             Some(Type::Slice {
                 elem: Box::new(elem),
@@ -353,7 +359,7 @@ fn map_c_type(raw: &str, allow_void: bool) -> Option<Type> {
     let mut base_tokens = Vec::new();
     for tok in normalized.split_whitespace() {
         match tok {
-            "const" => {}
+            "const" | "restrict" | "__restrict" | "__restrict__" => {}
             "volatile" => return None,
             other => base_tokens.push(other),
         }
@@ -368,16 +374,17 @@ fn map_c_type(raw: &str, allow_void: bool) -> Option<Type> {
 fn map_c_scalar_type(base: &str) -> Option<Type> {
     match base {
         "bool" | "_Bool" => Some(Type::Bool),
-        "int8_t" | "signed char" => Some(Type::I8),
+        "int8_t" | "char" | "signed char" => Some(Type::I8),
         "uint8_t" | "unsigned char" => Some(Type::U8),
         "int16_t" | "short" | "short int" | "signed short" | "signed short int" => Some(Type::I16),
         "uint16_t" | "unsigned short" | "unsigned short int" => Some(Type::U16),
         "int32_t" | "int" | "signed" | "signed int" => Some(Type::I32),
         "uint32_t" | "unsigned int" | "unsigned" => Some(Type::U32),
         "int64_t" | "long" | "long int" | "signed long" | "signed long int" | "long long"
-        | "long long int" | "signed long long" | "signed long long int" => Some(Type::I64),
+        | "long long int" | "signed long long" | "signed long long int" | "ptrdiff_t"
+        | "ssize_t" => Some(Type::I64),
         "uint64_t" | "unsigned long" | "unsigned long int" | "unsigned long long"
-        | "unsigned long long int" => Some(Type::U64),
+        | "unsigned long long int" | "size_t" => Some(Type::U64),
         "float" => Some(Type::F32),
         "double" => Some(Type::F64),
         _ => None,
@@ -573,5 +580,119 @@ mod tests {
 }"#;
         let nodes = parse_clang_ast_json(json, "dsp_api.h", "dsp", "^1.0.0").unwrap();
         assert!(nodes.is_empty());
+    }
+
+    #[test]
+    fn imports_lz4_style_char_buffers_and_size_types() {
+        let json = r#"{
+  "kind": "TranslationUnitDecl",
+  "inner": [
+    {
+      "kind": "FunctionDecl",
+      "loc": { "file": "/usr/include/lz4.h", "line": 10 },
+      "name": "LZ4_versionNumber",
+      "type": { "qualType": "int (void)" }
+    },
+    {
+      "kind": "FunctionDecl",
+      "loc": { "line": 20 },
+      "name": "LZ4_compressBound",
+      "type": { "qualType": "int (int)" },
+      "inner": [
+        { "kind": "ParmVarDecl", "name": "inputSize", "type": { "qualType": "int" } }
+      ]
+    },
+    {
+      "kind": "FunctionDecl",
+      "loc": { "line": 30 },
+      "name": "LZ4_decompress_safe",
+      "type": { "qualType": "int (const char * restrict, char * __restrict, int, int)" },
+      "inner": [
+        { "kind": "ParmVarDecl", "name": "src", "type": { "qualType": "const char * restrict" } },
+        { "kind": "ParmVarDecl", "name": "dst", "type": { "qualType": "char * __restrict" } },
+        { "kind": "ParmVarDecl", "name": "compressedSize", "type": { "qualType": "int" } },
+        { "kind": "ParmVarDecl", "name": "dstCapacity", "type": { "qualType": "int" } }
+      ]
+    },
+    {
+      "kind": "FunctionDecl",
+      "loc": { "line": 40 },
+      "name": "buf_metrics",
+      "type": { "qualType": "size_t (char, size_t, ptrdiff_t, ssize_t, const char * const)" },
+      "inner": [
+        { "kind": "ParmVarDecl", "name": "ch", "type": { "qualType": "char" } },
+        { "kind": "ParmVarDecl", "name": "n", "type": { "qualType": "const size_t" } },
+        { "kind": "ParmVarDecl", "name": "diff", "type": { "qualType": "ptrdiff_t" } },
+        { "kind": "ParmVarDecl", "name": "sdiff", "type": { "qualType": "ssize_t" } },
+        { "kind": "ParmVarDecl", "name": "raw", "type": { "qualType": "const char * const" } }
+      ]
+    }
+  ]
+}"#;
+        let nodes = parse_clang_ast_json(json, "lz4.h", "lz4", "^1.9.0")
+            .expect("LZ4 AST JSON parses");
+        assert_eq!(nodes.len(), 4);
+
+        let TopNode::ExternCpp(ver) = &nodes[0] else {
+            panic!("expected ExternCpp node");
+        };
+        assert_eq!(ver.id, "lz4.LZ4_versionNumber");
+        assert_eq!(ver.symbol, "LZ4_versionNumber");
+        assert!(ver.inputs.is_empty());
+        assert_eq!(ver.output.ty, Type::I32);
+
+        let TopNode::ExternCpp(bound) = &nodes[1] else {
+            panic!("expected ExternCpp node");
+        };
+        assert_eq!(bound.id, "lz4.LZ4_compressBound");
+        assert_eq!(bound.symbol, "LZ4_compressBound");
+        assert_eq!(bound.inputs.len(), 1);
+        assert_eq!(bound.inputs[0].ty, Type::I32);
+        assert_eq!(bound.output.ty, Type::I32);
+
+        let TopNode::ExternCpp(decomp) = &nodes[2] else {
+            panic!("expected ExternCpp node");
+        };
+        assert_eq!(decomp.id, "lz4.LZ4_decompress_safe");
+        assert_eq!(decomp.symbol, "LZ4_decompress_safe");
+        assert_eq!(decomp.output.ty, Type::I32);
+        assert_eq!(
+            decomp
+                .inputs
+                .iter()
+                .map(|p| p.ty.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                Type::Slice {
+                    elem: Box::new(Type::U8),
+                },
+                Type::SliceMut {
+                    elem: Box::new(Type::U8),
+                },
+                Type::I32,
+                Type::I32,
+            ]
+        );
+
+        let TopNode::ExternCpp(metrics) = &nodes[3] else {
+            panic!("expected ExternCpp node");
+        };
+        assert_eq!(metrics.output.ty, Type::U64);
+        assert_eq!(
+            metrics
+                .inputs
+                .iter()
+                .map(|p| p.ty.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                Type::I8,
+                Type::U64,
+                Type::I64,
+                Type::I64,
+                Type::Slice {
+                    elem: Box::new(Type::U8),
+                },
+            ]
+        );
     }
 }
