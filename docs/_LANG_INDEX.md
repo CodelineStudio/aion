@@ -41,7 +41,9 @@
 | `#33` | 33 | `docs/specs/SPEC-RING-DMA-ABI.md` | spec | minor | pending |
 | `#34` | 34 | `docs/specs/SPEC-HYBRID-REPLAY-TAPE.md` | spec | minor | pending |
 | `#35` | 35 | `docs/specs/SPEC-FLIGHT-RECORDER.md` | spec | minor | pending |
-| `#36` | 36 | `docs/specs/SPEC-FLIGHT-RECORDER.md` | spec | minor | pending |
+| `#37` | 37 | `docs/specs/SPEC-DIFF-LIFT.md` | spec | minor | pending |
+| `#38` | 38 | `docs/specs/SPEC-PROJECTION-DIAG-MAP.md` | spec | minor | pending |
+| `#39` | 39 | `docs/specs/SPEC-AIB-LARGE-LUT.md` | spec | minor | pending |
 
 ## Milestone Epics
 - `T01` (#1): [Epic] v0.1.0 — Canonical Graph Core, Dual C++23/Rust Emitter & Role-Isolated MCP
