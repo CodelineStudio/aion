@@ -560,6 +560,33 @@ pub fn b2_obj_json_schema() -> Value {
     })
 }
 
+/// Return the `llguidance`-native `B2-obj` JSON Schema with every `"oneOf"` rewritten to `"anyOf"`
+/// so `llguidance 1.11.0` compiles strictly without `coerce_one_of=True`.
+pub fn b2_obj_llg_schema() -> Value {
+    let mut schema = b2_obj_json_schema();
+    replace_one_of_with_any_of(&mut schema);
+    schema
+}
+
+fn replace_one_of_with_any_of(val: &mut Value) {
+    match val {
+        Value::Object(map) => {
+            if let Some(one_of) = map.remove("oneOf") {
+                map.insert("anyOf".to_owned(), one_of);
+            }
+            for v in map.values_mut() {
+                replace_one_of_with_any_of(v);
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr.iter_mut() {
+                replace_one_of_with_any_of(v);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Strictly validate a `B2-obj` JSON value: rejects missing `"k"`, unknown tags,
 /// unknown properties, and `null` on optional fields (allowing only `Ext.df: null`).
 pub fn validate_b2_obj(val: &Value) -> Result<(), String> {
@@ -1278,6 +1305,19 @@ fn list_tools() -> Value {
                 },
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "aion_query_idioms",
+            "description": "Query verified AION idioms by intent signature, id, or AST pattern with optional target silicon filter.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "silicon": { "type": "string" },
+                    "extra_path": { "type": "string" }
+                },
+                "additionalProperties": false
+            }
         }
     ])
 }
@@ -1300,6 +1340,7 @@ fn handle_tools_call(req_id: Value, params: &Value) -> Value {
         "aion_validate_b2" => tool_validate_b2(args),
         "aion_decode_b2" => tool_decode_b2(args),
         "aion_emit_view" => tool_emit_view(args),
+        "aion_query_idioms" => tool_query_idioms(args),
         other => {
             return jsonrpc_error(req_id, -32602, &format!("unknown tool: {other}"));
         }
@@ -1512,6 +1553,35 @@ fn tool_emit_view(args: &Value) -> Result<String, String> {
     .map_err(|d| d.to_json_capped())
 }
 
+fn tool_query_idioms(args: &Value) -> Result<String, String> {
+    let query = match args.get("query") {
+        None | Some(Value::Null) => "",
+        Some(v) => v
+            .as_str()
+            .ok_or_else(|| "argument 'query' must be a string".to_owned())?,
+    };
+    let silicon = match args.get("silicon") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_str()
+                .ok_or_else(|| "argument 'silicon' must be a string".to_owned())?,
+        ),
+    };
+    let extra_path = match args.get("extra_path") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_str()
+                .ok_or_else(|| "argument 'extra_path' must be a string".to_owned())?,
+        ),
+    };
+    let entries = crate::idioms::query_idioms(
+        query,
+        silicon,
+        extra_path.map(std::path::Path::new),
+    );
+    serde_json::to_string_pretty(&entries).map_err(|e| format!("serialize error: {e}"))
+}
+
 fn collect_node_hashes(nodes: &[TopNode]) -> Vec<Value> {
     let mut entries = Vec::with_capacity(nodes.len());
     for node in nodes {
@@ -1608,6 +1678,23 @@ enum geom.Kind:u8{
         }
     }
 
+    fn count_key_recursive(val: &Value, target: &str) -> usize {
+        match val {
+            Value::Object(map) => {
+                let here = usize::from(map.contains_key(target));
+                here + map
+                    .values()
+                    .map(|v| count_key_recursive(v, target))
+                    .sum::<usize>()
+            }
+            Value::Array(arr) => arr
+                .iter()
+                .map(|v| count_key_recursive(v, target))
+                .sum(),
+            _ => 0,
+        }
+    }
+
     #[test]
     fn schema_is_strict_draft_2020_12() {
         let schema = b2_obj_json_schema();
@@ -1642,6 +1729,29 @@ enum geom.Kind:u8{
             assert!(defs.contains_key(required), "missing $defs.{required}");
         }
         assert_no_additional_props(&schema, "$");
+    }
+
+    #[test]
+    fn llg_schema_replaces_one_of_with_any_of() {
+        let draft_schema = b2_obj_json_schema();
+        let orig_one_of = count_key_recursive(&draft_schema, "oneOf");
+        assert!(
+            orig_one_of > 0,
+            "expected Draft 2020-12 schema to contain oneOf"
+        );
+
+        let llg_schema = b2_obj_llg_schema();
+        assert_eq!(
+            count_key_recursive(&llg_schema, "oneOf"),
+            0,
+            "llguidance schema must not contain any oneOf keys"
+        );
+        assert_eq!(
+            count_key_recursive(&llg_schema, "anyOf"),
+            orig_one_of,
+            "expected every oneOf to be converted to anyOf"
+        );
+        assert_no_additional_props(&llg_schema, "$");
     }
 
     #[test]
@@ -1827,9 +1937,29 @@ fn math.safe_inc(x:i32)->out:i32{
             "aion_validate_b2",
             "aion_decode_b2",
             "aion_emit_view",
+            "aion_query_idioms",
         ] {
             assert!(names.contains(&expected), "missing tool {expected}");
         }
+
+        let idioms_resp = handle_jsonrpc_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "aion_query_idioms",
+                "arguments": { "query": "avx512", "silicon": "znver4" }
+            }
+        }))
+        .expect("tools/call aion_query_idioms returns response");
+        assert_eq!(idioms_resp["result"]["isError"], false);
+        let idioms_text = idioms_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("idioms text content");
+        let idioms_json: Value = serde_json::from_str(idioms_text).expect("valid idioms json");
+        let idioms_arr = idioms_json.as_array().expect("idioms array");
+        assert_eq!(idioms_arr.len(), 1);
+        assert_eq!(idioms_arr[0]["id"], "vec.dot_f32_avx512");
 
         let schema_resp = handle_jsonrpc_message(&json!({
             "jsonrpc": "2.0",
