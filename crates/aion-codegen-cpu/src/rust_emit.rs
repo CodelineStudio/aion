@@ -117,6 +117,19 @@ impl<'a> RsCtx<'a> {
                     Some(ty.clone())
                 }
             }
+            Expr::SimdLaneOp {
+                op,
+                elem_type,
+                lanes,
+                ..
+            } => match op.as_str() {
+                "vstore" => Some(Type::Unit),
+                "vreduce_add" | "vreduce_max" | "vreduce_min" => Some(elem_type.clone()),
+                _ => Some(Type::Vec {
+                    elem: Box::new(elem_type.clone()),
+                    lanes: *lanes,
+                }),
+            },
             Expr::If {
                 then_branch,
                 else_branch,
@@ -1056,6 +1069,24 @@ fn emit_expr(
             overflow,
             ..
         } => emit_scalar_alu(ctx, fn_id, tier, op, ty, args, overflow.as_deref(), env),
+        Expr::SimdLaneOp {
+            op,
+            elem_type,
+            lanes,
+            args,
+            overflow,
+            ..
+        } => emit_simd_lane_op(
+            ctx,
+            fn_id,
+            tier,
+            op,
+            elem_type,
+            *lanes,
+            args,
+            overflow.as_deref(),
+            env,
+        ),
         Expr::If {
             cond,
             then_branch,
@@ -1470,6 +1501,204 @@ fn emit_scalar_alu(
     }
 }
 
+fn is_valid_simd_lanes(lanes: u32) -> bool {
+    matches!(lanes, 1 | 2 | 4 | 8 | 16 | 32 | 64)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_simd_lane_op(
+    ctx: &mut RsCtx<'_>,
+    fn_id: &str,
+    tier: CodegenTier,
+    op: &str,
+    elem_type: &Type,
+    lanes: u32,
+    args: &[Expr],
+    overflow: Option<&str>,
+    env: &[(String, Type)],
+) -> Result<String, AionDiagnostic> {
+    if !is_valid_simd_lanes(lanes) {
+        return Err(codegen_diag(
+            "E_CODEGEN_INVALID_SIMD_LANES",
+            fn_id,
+            "use lanes in {1,2,4,8,16,32,64}",
+        ));
+    }
+
+    let mut rendered = Vec::with_capacity(args.len());
+    for a in args {
+        rendered.push(emit_expr(ctx, fn_id, tier, a, env)?);
+    }
+
+    let check_arity = |n: usize| -> Result<(), AionDiagnostic> {
+        if args.len() != n {
+            Err(codegen_diag(
+                "E_CODEGEN_SIMD_ARITY",
+                fn_id,
+                &format!("supply {n} arguments to simd::{op}"),
+            ))
+        } else {
+            Ok(())
+        }
+    };
+
+    let t = rs_type(elem_type, None);
+    let is_fp = matches!(elem_type, Type::F32 | Type::F64);
+    let is_half = matches!(elem_type, Type::F16 | Type::Bf16);
+    let traps = overflow == Some("trap");
+
+    match op {
+        "vsplat" => {
+            check_arity(1)?;
+            Ok(format!("[({}) as {t}; {lanes}]", rendered[0]))
+        }
+        "vload" => {
+            check_arity(2)?;
+            Ok(format!(
+                "{{ let __aion_src = &({})[..]; let __aion_off = ({}) as usize; let __aion_end = __aion_off.checked_add({lanes}usize).expect(\"vload index overflow\"); assert!(__aion_end <= __aion_src.len(), \"vload out of bounds\"); core::array::from_fn::<{t}, {lanes}, _>(|__aion_i| __aion_src[__aion_off + __aion_i]) }}",
+                rendered[0], rendered[1]
+            ))
+        }
+        "vstore" => {
+            check_arity(3)?;
+            Ok(format!(
+                "{{ let __aion_dst = &mut ({})[..]; let __aion_off = ({}) as usize; let __aion_end = __aion_off.checked_add({lanes}usize).expect(\"vstore index overflow\"); let __aion_val: [{t}; {lanes}] = {}; assert!(__aion_end <= __aion_dst.len(), \"vstore out of bounds\"); __aion_dst[__aion_off..__aion_end].copy_from_slice(&__aion_val); }}",
+                rendered[0], rendered[1], rendered[2]
+            ))
+        }
+        "vadd" | "vsub" | "vmul" => {
+            check_arity(2)?;
+            let lane_expr = if is_fp {
+                let sym = match op {
+                    "vadd" => "+",
+                    "vsub" => "-",
+                    _ => "*",
+                };
+                format!("__aion_a[__aion_i] {sym} __aion_b[__aion_i]")
+            } else if is_half {
+                return Err(codegen_diag(
+                    "UNSUPPORTED_HALF_FLOAT_OP",
+                    fn_id,
+                    "use_f32_or_f64",
+                ));
+            } else {
+                let base_op = &op[1..];
+                if traps {
+                    format!("__aion_a[__aion_i].checked_{base_op}(__aion_b[__aion_i]).unwrap()")
+                } else {
+                    format!("__aion_a[__aion_i].wrapping_{base_op}(__aion_b[__aion_i])")
+                }
+            };
+            Ok(format!(
+                "{{ let __aion_a: [{t}; {lanes}] = {}; let __aion_b: [{t}; {lanes}] = {}; core::array::from_fn::<{t}, {lanes}, _>(|__aion_i| {lane_expr}) }}",
+                rendered[0], rendered[1]
+            ))
+        }
+        "vfma" => {
+            check_arity(3)?;
+            if is_half {
+                return Err(codegen_diag(
+                    "UNSUPPORTED_HALF_FLOAT_OP",
+                    fn_id,
+                    "use_f32_or_f64",
+                ));
+            }
+            let lane_expr = if is_fp {
+                "__aion_a[__aion_i].mul_add(__aion_b[__aion_i], __aion_c[__aion_i])"
+            } else if traps {
+                "__aion_a[__aion_i].checked_mul(__aion_b[__aion_i]).unwrap().checked_add(__aion_c[__aion_i]).unwrap()"
+            } else {
+                "__aion_a[__aion_i].wrapping_mul(__aion_b[__aion_i]).wrapping_add(__aion_c[__aion_i])"
+            };
+            Ok(format!(
+                "{{ let __aion_a: [{t}; {lanes}] = {}; let __aion_b: [{t}; {lanes}] = {}; let __aion_c: [{t}; {lanes}] = {}; core::array::from_fn::<{t}, {lanes}, _>(|__aion_i| {lane_expr}) }}",
+                rendered[0], rendered[1], rendered[2]
+            ))
+        }
+        "vmin" | "vmax" => {
+            check_arity(2)?;
+            let method = if op == "vmin" { "min" } else { "max" };
+            Ok(format!(
+                "{{ let __aion_a: [{t}; {lanes}] = {}; let __aion_b: [{t}; {lanes}] = {}; core::array::from_fn::<{t}, {lanes}, _>(|__aion_i| __aion_a[__aion_i].{method}(__aion_b[__aion_i])) }}",
+                rendered[0], rendered[1]
+            ))
+        }
+        "vabs" => {
+            check_arity(1)?;
+            if is_half {
+                return Err(codegen_diag(
+                    "UNSUPPORTED_HALF_FLOAT_OP",
+                    fn_id,
+                    "use_f32_or_f64",
+                ));
+            }
+            let lane_expr = if is_fp {
+                "__aion_a[__aion_i].abs()"
+            } else if is_signed_int_type(elem_type) {
+                if traps {
+                    "__aion_a[__aion_i].checked_abs().unwrap()"
+                } else {
+                    "__aion_a[__aion_i].wrapping_abs()"
+                }
+            } else {
+                "__aion_a[__aion_i]"
+            };
+            Ok(format!(
+                "{{ let __aion_a: [{t}; {lanes}] = {}; core::array::from_fn::<{t}, {lanes}, _>(|__aion_i| {lane_expr}) }}",
+                rendered[0]
+            ))
+        }
+        "vsqrt" => {
+            check_arity(1)?;
+            if !is_fp {
+                return Err(codegen_diag(
+                    "E_CODEGEN_SIMD_TYPE",
+                    fn_id,
+                    "vsqrt requires f32 or f64 lane type",
+                ));
+            }
+            Ok(format!(
+                "{{ let __aion_a: [{t}; {lanes}] = {}; core::array::from_fn::<{t}, {lanes}, _>(|__aion_i| __aion_a[__aion_i].sqrt()) }}",
+                rendered[0]
+            ))
+        }
+        "vreduce_add" => {
+            check_arity(1)?;
+            if is_half {
+                return Err(codegen_diag(
+                    "UNSUPPORTED_HALF_FLOAT_OP",
+                    fn_id,
+                    "use_f32_or_f64",
+                ));
+            }
+            let step = if is_fp {
+                "__aion_acc = __aion_acc + __aion_a[__aion_i];"
+            } else if traps {
+                "__aion_acc = __aion_acc.checked_add(__aion_a[__aion_i]).unwrap();"
+            } else {
+                "__aion_acc = __aion_acc.wrapping_add(__aion_a[__aion_i]);"
+            };
+            Ok(format!(
+                "{{ let __aion_a: [{t}; {lanes}] = {}; let mut __aion_acc: {t} = __aion_a[0]; for __aion_i in 1usize..{lanes}usize {{ {step} }} __aion_acc }}",
+                rendered[0]
+            ))
+        }
+        "vreduce_max" | "vreduce_min" => {
+            check_arity(1)?;
+            let method = if op == "vreduce_max" { "max" } else { "min" };
+            Ok(format!(
+                "{{ let __aion_a: [{t}; {lanes}] = {}; let mut __aion_acc: {t} = __aion_a[0]; for __aion_i in 1usize..{lanes}usize {{ __aion_acc = __aion_acc.{method}(__aion_a[__aion_i]); }} __aion_acc }}",
+                rendered[0]
+            ))
+        }
+        _ => Err(codegen_diag(
+            "E_CODEGEN_UNSUPPORTED_SIMD_OP",
+            fn_id,
+            &format!("replace unsupported simd op '{op}'"),
+        )),
+    }
+}
+
 fn is_cmp_op(op: &str) -> bool {
     matches!(
         op,
@@ -1529,6 +1758,16 @@ fn collect_mutated_targets(expr: &Expr, out: &mut BTreeSet<String>) {
             }
         }
         Expr::Call { args, .. } | Expr::ScalarAlu { args, .. } => {
+            for a in args {
+                collect_mutated_targets(a, out);
+            }
+        }
+        Expr::SimdLaneOp { op, args, .. } => {
+            if op == "vstore" {
+                if let Some(Expr::Ref(name)) = args.first() {
+                    out.insert(name.clone());
+                }
+            }
             for a in args {
                 collect_mutated_targets(a, out);
             }
@@ -1729,6 +1968,7 @@ fn rs_type(ty: &Type, lt: Option<&str>) -> String {
         Type::Unit => "()".to_owned(),
         Type::Named(name) => mangle_type_name(name),
         Type::Array { elem, len } => format!("[{}; {len}]", rs_type(elem, None)),
+        Type::Vec { elem, lanes } => format!("[{}; {lanes}]", rs_type(elem, None)),
         Type::Slice { elem } => format!("&{lt_sp}[{}]", rs_type(elem, None)),
         Type::SliceMut { elem } => format!("&{lt_sp}mut [{}]", rs_type(elem, None)),
     }

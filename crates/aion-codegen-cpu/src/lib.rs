@@ -160,7 +160,9 @@ pub(crate) fn contains_loop(expr: &Expr) -> bool {
         Expr::SliceView {
             base, offset, len, ..
         } => contains_loop(base) || contains_loop(offset) || contains_loop(len),
-        Expr::ScalarAlu { args, .. } => args.iter().any(contains_loop),
+        Expr::ScalarAlu { args, .. } | Expr::SimdLaneOp { args, .. } => {
+            args.iter().any(contains_loop)
+        }
         Expr::If {
             cond,
             then_branch,
@@ -196,7 +198,10 @@ pub(crate) fn contains_loop(expr: &Expr) -> bool {
 pub(crate) fn collect_type_deps(ty: &Type, out: &mut Vec<String>) {
     match ty {
         Type::Named(name) => out.push(name.clone()),
-        Type::Array { elem, .. } | Type::Slice { elem } | Type::SliceMut { elem } => {
+        Type::Array { elem, .. }
+        | Type::Slice { elem }
+        | Type::SliceMut { elem }
+        | Type::Vec { elem, .. } => {
             collect_type_deps(elem, out);
         }
         _ => {}
@@ -698,5 +703,156 @@ mod tests {
         assert!(rs.contains("match "));
         assert!(rs.contains("'__exit:"));
         assert!(rs.contains("break '__exit"));
+    }
+
+    #[test]
+    fn runtime_helpers_include_avx512_intrinsics() {
+        let hpp = include_str!("../../aion-runtime/c/aion_rt_helpers.hpp");
+        assert!(hpp.contains("struct AionVec"));
+        assert!(hpp.contains("__AVX512F__"));
+        assert!(hpp.contains("#include <immintrin.h>"));
+        for intrinsic in [
+            "_mm512_set1_ps",
+            "_mm512_loadu_ps",
+            "_mm512_storeu_ps",
+            "_mm512_add_ps",
+            "_mm512_sub_ps",
+            "_mm512_mul_ps",
+            "_mm512_fmadd_ps",
+            "_mm512_min_ps",
+            "_mm512_max_ps",
+            "_mm512_sqrt_ps",
+            "_mm512_reduce_add_ps",
+            "_mm512_reduce_max_ps",
+            "_mm512_reduce_min_ps",
+        ] {
+            assert!(hpp.contains(intrinsic), "missing intrinsic {intrinsic}");
+        }
+    }
+
+    #[test]
+    fn simd_vec_cpp23_and_rust_emission_and_tier_bounds() {
+        let simd_op = |op: &str, args: Vec<Expr>| Expr::SimdLaneOp {
+            op: op.to_owned(),
+            elem_type: Type::F32,
+            lanes: 16,
+            args,
+            rounding: Some("rn".to_owned()),
+            overflow: None,
+        };
+        let f = TopNode::Fn(base_fn(
+            "simd.fma_reduce",
+            vec![
+                Param {
+                    name: "src".to_owned(),
+                    ty: Type::Slice {
+                        elem: Box::new(Type::F32),
+                    },
+                },
+                Param {
+                    name: "dst".to_owned(),
+                    ty: Type::SliceMut {
+                        elem: Box::new(Type::F32),
+                    },
+                },
+                Param {
+                    name: "idx".to_owned(),
+                    ty: Type::U32,
+                },
+                Param {
+                    name: "s".to_owned(),
+                    ty: Type::F32,
+                },
+            ],
+            Type::F32,
+            Expr::Let {
+                name: "v".to_owned(),
+                is_mut: false,
+                ty: Type::Vec {
+                    elem: Box::new(Type::F32),
+                    lanes: 16,
+                },
+                val: Box::new(simd_op(
+                    "vload",
+                    vec![Expr::Ref("src".to_owned()), Expr::Ref("idx".to_owned())],
+                )),
+                body: Box::new(Expr::Let {
+                    name: "sv".to_owned(),
+                    is_mut: false,
+                    ty: Type::Vec {
+                        elem: Box::new(Type::F32),
+                        lanes: 16,
+                    },
+                    val: Box::new(simd_op("vsplat", vec![Expr::Ref("s".to_owned())])),
+                    body: Box::new(Expr::Let {
+                        name: "r".to_owned(),
+                        is_mut: false,
+                        ty: Type::Vec {
+                            elem: Box::new(Type::F32),
+                            lanes: 16,
+                        },
+                        val: Box::new(simd_op(
+                            "vfma",
+                            vec![
+                                Expr::Ref("v".to_owned()),
+                                Expr::Ref("sv".to_owned()),
+                                simd_op(
+                                    "vsqrt",
+                                    vec![simd_op("vabs", vec![Expr::Ref("v".to_owned())])],
+                                ),
+                            ],
+                        )),
+                        body: Box::new(Expr::Seq {
+                            stmts: vec![simd_op(
+                                "vstore",
+                                vec![
+                                    Expr::Ref("dst".to_owned()),
+                                    Expr::Ref("idx".to_owned()),
+                                    Expr::Ref("r".to_owned()),
+                                ],
+                            )],
+                            tail: Some(Box::new(simd_op(
+                                "vreduce_add",
+                                vec![Expr::Ref("r".to_owned())],
+                            ))),
+                        }),
+                    }),
+                }),
+            },
+        ));
+
+        let nodes = vec![f];
+
+        let mut opts_t2 = CodegenOptions::default();
+        opts_t2.default_tier = CodegenTier::Tier2FuzzSanitized;
+        let cpp_t2 = emit_cpp23_with_options(&nodes, "simd.aion", &opts_t2).unwrap();
+        assert!(cpp_t2.contains("#include \"aion_rt_helpers.hpp\""));
+        assert!(cpp_t2.contains("aion_rt::AionVec<float, 16>"));
+        assert!(cpp_t2.contains("aion_rt::vload<true, 16>"));
+        assert!(cpp_t2.contains("aion_rt::vstore<true>"));
+        assert!(cpp_t2.contains("aion_rt::vfma("));
+        assert!(cpp_t2.contains("aion_rt::vsqrt("));
+        assert!(cpp_t2.contains("aion_rt::vabs("));
+        assert!(cpp_t2.contains("aion_rt::vreduce_add("));
+
+        let mut opts_t1 = CodegenOptions::default();
+        opts_t1.default_tier = CodegenTier::Tier1SmtProved;
+        let cpp_t1 = emit_cpp23_with_options(&nodes, "simd.aion", &opts_t1).unwrap();
+        assert!(cpp_t1.contains("aion_rt::vload<false, 16>"));
+        assert!(cpp_t1.contains("aion_rt::vstore<false>"));
+        assert!(!cpp_t1.contains("aion_rt::vload<true"));
+        assert!(!cpp_t1.contains("aion_rt::vstore<true"));
+
+        let rs_t2 = emit_rust(&nodes, "simd.aion", &opts_t2).unwrap();
+        assert!(!rs_t2.contains("unsafe"));
+        assert!(rs_t2.contains("[f32; 16]"));
+        assert!(rs_t2.contains(".mul_add("));
+        assert!(rs_t2.contains(".sqrt()"));
+        assert!(rs_t2.contains(".abs()"));
+        assert!(rs_t2.contains("copy_from_slice"));
+
+        let rs_t1 = emit_rust(&nodes, "simd.aion", &opts_t1).unwrap();
+        assert!(!rs_t1.contains("unsafe"));
+        assert!(rs_t1.contains(".mul_add("));
     }
 }

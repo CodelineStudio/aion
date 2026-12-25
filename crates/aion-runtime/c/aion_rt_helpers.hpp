@@ -2,11 +2,17 @@
 #ifndef AION_RT_HELPERS_HPP
 #define AION_RT_HELPERS_HPP
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <type_traits>
+
+#if defined(__AVX512F__)
+#include <immintrin.h>
+#endif
 
 #include "aion_std_io.h"
 
@@ -364,6 +370,475 @@ template <typename T>
         __builtin_trap();
     }
     return a < static_cast<T>(0) ? static_cast<T>(-a) : a;
+}
+
+// --- Portable & AVX-512 SIMD lane helpers (zero VZEROUPPER inside loops) ---
+
+constexpr std::size_t aion_vec_align(std::size_t bytes) noexcept {
+    return bytes >= 64 ? 64
+         : bytes >= 32 ? 32
+         : bytes >= 16 ? 16
+         : bytes >= 8  ? 8
+         : bytes >= 4  ? 4
+         : bytes >= 2  ? 2
+                       : 1;
+}
+
+template <typename T, std::size_t L>
+struct AionVec {
+    static_assert(L > 0, "AionVec lanes must be > 0");
+    alignas(aion_vec_align(sizeof(T) * L)) T v[L];
+};
+
+namespace detail {
+
+template <typename T>
+inline constexpr bool is_std_fp_v = std::is_same_v<T, float> || std::is_same_v<T, double>;
+
+template <typename T>
+[[nodiscard]] inline T lane_add(T a, T b) noexcept {
+    if constexpr (is_std_fp_v<T>) {
+        return a + b;
+    } else if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
+        using U = std::make_unsigned_t<T>;
+        return static_cast<T>(static_cast<U>(a) + static_cast<U>(b));
+    } else {
+        return static_cast<T>(static_cast<float>(a) + static_cast<float>(b));
+    }
+}
+
+template <typename T>
+[[nodiscard]] inline T lane_sub(T a, T b) noexcept {
+    if constexpr (is_std_fp_v<T>) {
+        return a - b;
+    } else if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
+        using U = std::make_unsigned_t<T>;
+        return static_cast<T>(static_cast<U>(a) - static_cast<U>(b));
+    } else {
+        return static_cast<T>(static_cast<float>(a) - static_cast<float>(b));
+    }
+}
+
+template <typename T>
+[[nodiscard]] inline T lane_mul(T a, T b) noexcept {
+    if constexpr (is_std_fp_v<T>) {
+        return a * b;
+    } else if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
+        using U = std::make_unsigned_t<T>;
+        return static_cast<T>(static_cast<U>(a) * static_cast<U>(b));
+    } else {
+        return static_cast<T>(static_cast<float>(a) * static_cast<float>(b));
+    }
+}
+
+template <typename T>
+[[nodiscard]] inline T lane_fma(T a, T b, T c) noexcept {
+    if constexpr (is_std_fp_v<T>) {
+        return std::fma(a, b, c);
+    } else if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
+        using U = std::make_unsigned_t<T>;
+        return static_cast<T>(static_cast<U>(a) * static_cast<U>(b) + static_cast<U>(c));
+    } else {
+        return static_cast<T>(
+            std::fma(static_cast<float>(a), static_cast<float>(b), static_cast<float>(c)));
+    }
+}
+
+template <typename T>
+[[nodiscard]] inline T lane_min(T a, T b) noexcept {
+    if constexpr (is_std_fp_v<T>) {
+        return std::fmin(a, b);
+    } else if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
+        return std::min(a, b);
+    } else {
+        return static_cast<T>(std::fmin(static_cast<float>(a), static_cast<float>(b)));
+    }
+}
+
+template <typename T>
+[[nodiscard]] inline T lane_max(T a, T b) noexcept {
+    if constexpr (is_std_fp_v<T>) {
+        return std::fmax(a, b);
+    } else if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
+        return std::max(a, b);
+    } else {
+        return static_cast<T>(std::fmax(static_cast<float>(a), static_cast<float>(b)));
+    }
+}
+
+template <typename T>
+[[nodiscard]] inline T lane_abs(T a) noexcept {
+    if constexpr (is_std_fp_v<T>) {
+        return std::fabs(a);
+    } else if constexpr (std::is_signed_v<T> && std::is_integral_v<T>) {
+        using U = std::make_unsigned_t<T>;
+        const U ua = static_cast<U>(a);
+        return a < static_cast<T>(0) ? static_cast<T>(static_cast<U>(0) - ua) : a;
+    } else if constexpr (std::is_unsigned_v<T> && std::is_integral_v<T>) {
+        return a;
+    } else {
+        return static_cast<T>(std::fabs(static_cast<float>(a)));
+    }
+}
+
+template <typename T>
+[[nodiscard]] inline T lane_sqrt(T a) noexcept {
+    if constexpr (is_std_fp_v<T>) {
+        return std::sqrt(a);
+    } else {
+        return static_cast<T>(std::sqrt(static_cast<float>(a)));
+    }
+}
+
+}  // namespace detail
+
+template <typename T, std::size_t L>
+[[nodiscard]] inline AionVec<T, L> vsplat(T x) noexcept {
+    AionVec<T, L> out{};
+#if defined(__AVX512F__)
+    if constexpr (std::is_same_v<T, float> && L == 16) {
+        _mm512_storeu_ps(out.v, _mm512_set1_ps(x));
+        return out;
+    }
+#endif
+    for (std::size_t i = 0; i < L; ++i) {
+        out.v[i] = x;
+    }
+    return out;
+}
+
+template <bool CheckBounds = true, std::size_t L, typename T>
+[[nodiscard]] inline AionVec<T, L> vload(
+    AionSlice<T> base,
+    std::size_t idx) noexcept {
+    if constexpr (CheckBounds) {
+        if (base.ptr == nullptr || idx > base.len || L > base.len - idx) {
+            __builtin_trap();
+        }
+    }
+    AionVec<T, L> out{};
+#if defined(__AVX512F__)
+    if constexpr (std::is_same_v<T, float> && L == 16) {
+        _mm512_storeu_ps(out.v, _mm512_loadu_ps(base.ptr + idx));
+        return out;
+    }
+#endif
+    for (std::size_t i = 0; i < L; ++i) {
+        out.v[i] = base.ptr[idx + i];
+    }
+    return out;
+}
+
+template <bool CheckBounds = true, std::size_t L, typename T>
+[[nodiscard]] inline AionVec<T, L> vload(
+    AionSliceMut<T> base,
+    std::size_t idx) noexcept {
+    if constexpr (CheckBounds) {
+        if (base.ptr == nullptr || idx > base.len || L > base.len - idx) {
+            __builtin_trap();
+        }
+    }
+    AionVec<T, L> out{};
+#if defined(__AVX512F__)
+    if constexpr (std::is_same_v<T, float> && L == 16) {
+        _mm512_storeu_ps(out.v, _mm512_loadu_ps(base.ptr + idx));
+        return out;
+    }
+#endif
+    for (std::size_t i = 0; i < L; ++i) {
+        out.v[i] = base.ptr[idx + i];
+    }
+    return out;
+}
+
+template <bool CheckBounds = true, std::size_t L, typename T, std::size_t N>
+[[nodiscard]] inline AionVec<T, L> vload(
+    const std::array<T, N>& base,
+    std::size_t idx) noexcept {
+    if constexpr (CheckBounds) {
+        if (idx > N || L > N - idx) {
+            __builtin_trap();
+        }
+    }
+    AionVec<T, L> out{};
+#if defined(__AVX512F__)
+    if constexpr (std::is_same_v<T, float> && L == 16) {
+        _mm512_storeu_ps(out.v, _mm512_loadu_ps(base.data() + idx));
+        return out;
+    }
+#endif
+    for (std::size_t i = 0; i < L; ++i) {
+        out.v[i] = base[idx + i];
+    }
+    return out;
+}
+
+template <bool CheckBounds = true, std::size_t L>
+[[nodiscard]] inline AionVec<std::uint8_t, L> vload(
+    AionSliceU8 base,
+    std::size_t idx) noexcept {
+    if constexpr (CheckBounds) {
+        if (base.ptr == nullptr || idx > base.len || L > base.len - idx) {
+            __builtin_trap();
+        }
+    }
+    AionVec<std::uint8_t, L> out{};
+    for (std::size_t i = 0; i < L; ++i) {
+        out.v[i] = base.ptr[idx + i];
+    }
+    return out;
+}
+
+template <bool CheckBounds = true, std::size_t L>
+[[nodiscard]] inline AionVec<std::uint8_t, L> vload(
+    AionSliceMutU8 base,
+    std::size_t idx) noexcept {
+    if constexpr (CheckBounds) {
+        if (base.ptr == nullptr || idx > base.len || L > base.len - idx) {
+            __builtin_trap();
+        }
+    }
+    AionVec<std::uint8_t, L> out{};
+    for (std::size_t i = 0; i < L; ++i) {
+        out.v[i] = base.ptr[idx + i];
+    }
+    return out;
+}
+
+template <bool CheckBounds = true, typename T, std::size_t L>
+inline void vstore(
+    AionSliceMut<T> base,
+    std::size_t idx,
+    const AionVec<T, L>& val) noexcept {
+    if constexpr (CheckBounds) {
+        if (base.ptr == nullptr || idx > base.len || L > base.len - idx) {
+            __builtin_trap();
+        }
+    }
+#if defined(__AVX512F__)
+    if constexpr (std::is_same_v<T, float> && L == 16) {
+        _mm512_storeu_ps(base.ptr + idx, _mm512_loadu_ps(val.v));
+        return;
+    }
+#endif
+    for (std::size_t i = 0; i < L; ++i) {
+        base.ptr[idx + i] = val.v[i];
+    }
+}
+
+template <bool CheckBounds = true, typename T, std::size_t N, std::size_t L>
+inline void vstore(
+    std::array<T, N>& base,
+    std::size_t idx,
+    const AionVec<T, L>& val) noexcept {
+    if constexpr (CheckBounds) {
+        if (idx > N || L > N - idx) {
+            __builtin_trap();
+        }
+    }
+#if defined(__AVX512F__)
+    if constexpr (std::is_same_v<T, float> && L == 16) {
+        _mm512_storeu_ps(base.data() + idx, _mm512_loadu_ps(val.v));
+        return;
+    }
+#endif
+    for (std::size_t i = 0; i < L; ++i) {
+        base[idx + i] = val.v[i];
+    }
+}
+
+template <bool CheckBounds = true, std::size_t L>
+inline void vstore(
+    AionSliceMutU8 base,
+    std::size_t idx,
+    const AionVec<std::uint8_t, L>& val) noexcept {
+    if constexpr (CheckBounds) {
+        if (base.ptr == nullptr || idx > base.len || L > base.len - idx) {
+            __builtin_trap();
+        }
+    }
+    for (std::size_t i = 0; i < L; ++i) {
+        base.ptr[idx + i] = val.v[i];
+    }
+}
+
+template <typename T, std::size_t L>
+[[nodiscard]] inline AionVec<T, L> vadd(
+    const AionVec<T, L>& a,
+    const AionVec<T, L>& b) noexcept {
+    AionVec<T, L> out{};
+#if defined(__AVX512F__)
+    if constexpr (std::is_same_v<T, float> && L == 16) {
+        _mm512_storeu_ps(out.v, _mm512_add_ps(_mm512_loadu_ps(a.v), _mm512_loadu_ps(b.v)));
+        return out;
+    }
+#endif
+    for (std::size_t i = 0; i < L; ++i) {
+        out.v[i] = detail::lane_add(a.v[i], b.v[i]);
+    }
+    return out;
+}
+
+template <typename T, std::size_t L>
+[[nodiscard]] inline AionVec<T, L> vsub(
+    const AionVec<T, L>& a,
+    const AionVec<T, L>& b) noexcept {
+    AionVec<T, L> out{};
+#if defined(__AVX512F__)
+    if constexpr (std::is_same_v<T, float> && L == 16) {
+        _mm512_storeu_ps(out.v, _mm512_sub_ps(_mm512_loadu_ps(a.v), _mm512_loadu_ps(b.v)));
+        return out;
+    }
+#endif
+    for (std::size_t i = 0; i < L; ++i) {
+        out.v[i] = detail::lane_sub(a.v[i], b.v[i]);
+    }
+    return out;
+}
+
+template <typename T, std::size_t L>
+[[nodiscard]] inline AionVec<T, L> vmul(
+    const AionVec<T, L>& a,
+    const AionVec<T, L>& b) noexcept {
+    AionVec<T, L> out{};
+#if defined(__AVX512F__)
+    if constexpr (std::is_same_v<T, float> && L == 16) {
+        _mm512_storeu_ps(out.v, _mm512_mul_ps(_mm512_loadu_ps(a.v), _mm512_loadu_ps(b.v)));
+        return out;
+    }
+#endif
+    for (std::size_t i = 0; i < L; ++i) {
+        out.v[i] = detail::lane_mul(a.v[i], b.v[i]);
+    }
+    return out;
+}
+
+template <typename T, std::size_t L>
+[[nodiscard]] inline AionVec<T, L> vfma(
+    const AionVec<T, L>& a,
+    const AionVec<T, L>& b,
+    const AionVec<T, L>& c) noexcept {
+    AionVec<T, L> out{};
+#if defined(__AVX512F__)
+    if constexpr (std::is_same_v<T, float> && L == 16) {
+        _mm512_storeu_ps(
+            out.v,
+            _mm512_fmadd_ps(_mm512_loadu_ps(a.v), _mm512_loadu_ps(b.v), _mm512_loadu_ps(c.v)));
+        return out;
+    }
+#endif
+    for (std::size_t i = 0; i < L; ++i) {
+        out.v[i] = detail::lane_fma(a.v[i], b.v[i], c.v[i]);
+    }
+    return out;
+}
+
+template <typename T, std::size_t L>
+[[nodiscard]] inline AionVec<T, L> vmin(
+    const AionVec<T, L>& a,
+    const AionVec<T, L>& b) noexcept {
+    AionVec<T, L> out{};
+#if defined(__AVX512F__)
+    if constexpr (std::is_same_v<T, float> && L == 16) {
+        _mm512_storeu_ps(out.v, _mm512_min_ps(_mm512_loadu_ps(a.v), _mm512_loadu_ps(b.v)));
+        return out;
+    }
+#endif
+    for (std::size_t i = 0; i < L; ++i) {
+        out.v[i] = detail::lane_min(a.v[i], b.v[i]);
+    }
+    return out;
+}
+
+template <typename T, std::size_t L>
+[[nodiscard]] inline AionVec<T, L> vmax(
+    const AionVec<T, L>& a,
+    const AionVec<T, L>& b) noexcept {
+    AionVec<T, L> out{};
+#if defined(__AVX512F__)
+    if constexpr (std::is_same_v<T, float> && L == 16) {
+        _mm512_storeu_ps(out.v, _mm512_max_ps(_mm512_loadu_ps(a.v), _mm512_loadu_ps(b.v)));
+        return out;
+    }
+#endif
+    for (std::size_t i = 0; i < L; ++i) {
+        out.v[i] = detail::lane_max(a.v[i], b.v[i]);
+    }
+    return out;
+}
+
+template <typename T, std::size_t L>
+[[nodiscard]] inline AionVec<T, L> vabs(const AionVec<T, L>& a) noexcept {
+    AionVec<T, L> out{};
+#if defined(__AVX512F__)
+    if constexpr (std::is_same_v<T, float> && L == 16) {
+        const __m512i mask = _mm512_set1_epi32(0x7FFFFFFF);
+        const __m512 v = _mm512_loadu_ps(a.v);
+        _mm512_storeu_ps(out.v, _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v), mask)));
+        return out;
+    }
+#endif
+    for (std::size_t i = 0; i < L; ++i) {
+        out.v[i] = detail::lane_abs(a.v[i]);
+    }
+    return out;
+}
+
+template <typename T, std::size_t L>
+[[nodiscard]] inline AionVec<T, L> vsqrt(const AionVec<T, L>& a) noexcept {
+    AionVec<T, L> out{};
+#if defined(__AVX512F__)
+    if constexpr (std::is_same_v<T, float> && L == 16) {
+        _mm512_storeu_ps(out.v, _mm512_sqrt_ps(_mm512_loadu_ps(a.v)));
+        return out;
+    }
+#endif
+    for (std::size_t i = 0; i < L; ++i) {
+        out.v[i] = detail::lane_sqrt(a.v[i]);
+    }
+    return out;
+}
+
+template <typename T, std::size_t L>
+[[nodiscard]] inline T vreduce_add(const AionVec<T, L>& a) noexcept {
+#if defined(__AVX512F__)
+    if constexpr (std::is_same_v<T, float> && L == 16) {
+        return _mm512_reduce_add_ps(_mm512_loadu_ps(a.v));
+    }
+#endif
+    T acc = a.v[0];
+    for (std::size_t i = 1; i < L; ++i) {
+        acc = detail::lane_add(acc, a.v[i]);
+    }
+    return acc;
+}
+
+template <typename T, std::size_t L>
+[[nodiscard]] inline T vreduce_max(const AionVec<T, L>& a) noexcept {
+#if defined(__AVX512F__)
+    if constexpr (std::is_same_v<T, float> && L == 16) {
+        return _mm512_reduce_max_ps(_mm512_loadu_ps(a.v));
+    }
+#endif
+    T acc = a.v[0];
+    for (std::size_t i = 1; i < L; ++i) {
+        acc = detail::lane_max(acc, a.v[i]);
+    }
+    return acc;
+}
+
+template <typename T, std::size_t L>
+[[nodiscard]] inline T vreduce_min(const AionVec<T, L>& a) noexcept {
+#if defined(__AVX512F__)
+    if constexpr (std::is_same_v<T, float> && L == 16) {
+        return _mm512_reduce_min_ps(_mm512_loadu_ps(a.v));
+    }
+#endif
+    T acc = a.v[0];
+    for (std::size_t i = 1; i < L; ++i) {
+        acc = detail::lane_min(acc, a.v[i]);
+    }
+    return acc;
 }
 
 // --- FFI boundary guards (MXCSR & AVX vzeroupper) ---
