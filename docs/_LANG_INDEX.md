@@ -29,7 +29,7 @@
 | `#21` | 21 | `docs/specs/SPEC-STENCIL-FMT.md` | spec | minor | pending |
 | `#22` | 22 | `docs/brainstorms/03_arm64_sve2_backend.md` | spec | minor | pending |
 | `#23` | 23 | `docs/brainstorms/04_gpu_hybrid_work_split.md` | spec | minor | pending |
-| `T24` | 24 | `docs/rfcs/RFC-010_complete_language_syntax_and_grammar.md` | rfc | major | pending |
+| `T24` | 24 | `docs/rfcs/RFC-010_complete_language_syntax_and_grammar.md` | rfc | major | awaiting:/approve |
 | `T25` | 25 | `docs/specs/SPEC-001_complete_ast_nodes_and_op_catalog.md` | rfc | major | awaiting:/approve |
 | `T26` | 26 | `docs/specs/SPEC-002_syntax_extensibility_and_epoch_evolution.md` | rfc | major | awaiting:/approve |
 
