@@ -5,6 +5,18 @@ This project adheres to [Semantic Versioning](https://semver.org/) under the AIO
 
 ## [Unreleased]
 
+### Wave 9 — `memcpy` SIMD, LZ4 v2 Fast Path, `0-ULP` ARM64, `llvm-mca`, `libzstd` & IREE (`7df086d`..`9d8f5e7`)
+- **`memcpy` `vload`/`vstore` & LZ4 v2 Fast Path (`7df086d`, `ab0722a`, `#76`):** Switched `vload`/`vstore` to `std::memcpy`, added `src_len==0` (`-1`) guard and 8B/4B LZ4 fast paths: `repetitive_log` `4,005.5 MB/s`, `json_text` `2,480.5 MB/s`, `mixed_telemetry` `2,511.1 MB/s`, `incompressible` `18,193.2 MB/s`, ASan/UBSan `7,808.8 MB/s` (`10.1×` speedup), `big_clen=338` `12,622.7 MB/s` (`93.1%` of `liblz4`).
+- **Cross-ISA Parity & `llvm-mca` (`016fffa`, `0f17a20`, `#77`):** Enforced `-ffp-contract=off` for ARM64 QEMU `0-ULP` bit-exact parity; ran `llvm-mca` on the real 614-line LZ4 body (`IPC 2.18`).
+- **`libzstd 1.5.5` Import & `IREE 3.15.0` Smoke Test (`ccce310`, `c860187`, `#78`, `#79`):** Imported `libzstd 1.5.5` (`12/66`, live round-trip) and ran `IREE 3.15.0` mini-model (`257.2 ms` compile, `27.7 µs` exec, `max_abs_err 0.0`).
+- **Pipeline (`tools/pipeline/`):** Committed Wave 9 workflow script (`9d8f5e7`).
+
+### Wave 8 — `libhwloc` Topology, `mix.rs` Hardening, Live `llguidance` & LZ4 Corpus (`c790a46`..`a30fdf8`)
+- **Topology Probe (`c790a46`, `6c68743`, `#71`):** Added dynamic `libhwloc.so.15` + Rust sysfs cache topology probe (`24c / 4 CCDs / 32K L1d / 1M L2 / 32M L3`).
+- **Mix Hardening & Formatting (`bdbd319`, `d73569d`, `#70`, `#73`):** Hardened `mix.rs` with `O_NOFOLLOW` + `deny_unknown_fields`, verified `wave3_simd_gpu.aion` `fmt_clean` (`4/4`), and synced LZ4 SIMD idiom & docs.
+- **Live `llguidance` & LZ4 Corpus (`a68db2b`, `b022ada`, `#70`, `#72`, `#74`):** Measured `llguidance 1.11.0` live `LLMatcher` at `2.442 µs/token` (`p99 13.841 µs`) and added realistic 4-payload LZ4 corpus baseline.
+- **Pipeline (`tools/pipeline/`):** Committed Wave 8 workflow script (`a30fdf8`).
+
 ### Wave 7 — LZ4 16B SIMD, Strict `-Werror`, Atomic 8B Flight Recorder, Idiom DB & `aion schema --llg` (`0a1595e`..`c0bcff7`)
 - **LZ4 SIMD Performance (`examples/lz4_decode.aion`):** Added 16B SIMD bulk copy fast path (`offset>=16` guard with scalar tails) reaching `12,639.9 MB/s` (`92.7%` of `liblz4` on compressible `big_clen=338` block), validated with `1M` valid + `100k` garbage differential fuzzing (`95ec8e1`, `#64`).
 - **Strict `-Werror` C++23 Codegen (`crates/aion-codegen-cpu/src/cpp.rs`):** Fixed `-Wparentheses-equality` so emitted C++23 compiles cleanly under strict `-Werror` (`bc2225e`, `#65`).
