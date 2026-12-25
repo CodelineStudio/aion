@@ -19,7 +19,7 @@ pub use esbmc::verify_esbmc_node;
 pub use fuzz::verify_tier2_fuzz_node;
 pub use shadow_rustc::verify_shadow_rustc;
 
-pub const VERIFIER_VERSION: &str = "aion-verify-0.2.0";
+pub const VERIFIER_VERSION: &str = "aion-verify-0.2.1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum VerificationTier {
@@ -33,6 +33,8 @@ pub struct NodeReceipt {
     pub cache_key: String,
     pub self_tier: VerificationTier,
     pub tier_ceil: VerificationTier,
+    #[serde(default)]
+    pub bounds_proved: bool,
     pub backend: String,
     pub elapsed_ms: u64,
     pub notes: String,
@@ -140,6 +142,7 @@ pub fn verify_module(nodes: &[TopNode], cfg: &VerifyConfig) -> ModuleVerifyRepor
                     cache_key,
                     self_tier,
                     tier_ceil: VerificationTier::Tier2FuzzSanitized,
+                    bounds_proved: false,
                     backend,
                     elapsed_ms: 0,
                     notes,
@@ -164,6 +167,7 @@ pub fn verify_module(nodes: &[TopNode], cfg: &VerifyConfig) -> ModuleVerifyRepor
                     cache_key,
                     self_tier: VerificationTier::Tier1SmtProved,
                     tier_ceil: VerificationTier::Tier1SmtProved,
+                    bounds_proved: false,
                     backend: "skipped_non_fn".to_owned(),
                     elapsed_ms: 0,
                     notes: "type_decl".to_owned(),
@@ -175,6 +179,7 @@ pub fn verify_module(nodes: &[TopNode], cfg: &VerifyConfig) -> ModuleVerifyRepor
                     cache_key,
                     self_tier: VerificationTier::Tier2FuzzSanitized,
                     tier_ceil: VerificationTier::Tier2FuzzSanitized,
+                    bounds_proved: false,
                     backend: "skipped_non_fn".to_owned(),
                     elapsed_ms: 0,
                     notes: "extern_cpp_unverified_boundary".to_owned(),
@@ -258,7 +263,8 @@ fn verify_single_fn(
     passed: &mut bool,
 ) -> NodeReceipt {
     let mut fallback_reason: Option<&'static str> = None;
-    let static_bounds_note = if bounds::has_proved_static_slice_bounds(fn_node) {
+    let bounds_proved = bounds::has_proved_static_slice_bounds(fn_node);
+    let static_bounds_note = if bounds_proved {
         ";static_bounds_proved"
     } else {
         ""
@@ -272,6 +278,7 @@ fn verify_single_fn(
                     cache_key: cache_key.to_owned(),
                     self_tier: VerificationTier::Tier1SmtProved,
                     tier_ceil: VerificationTier::Tier1SmtProved,
+                    bounds_proved,
                     backend: "esbmc".to_owned(),
                     elapsed_ms: 0,
                     notes: format!("proved{static_bounds_note}"),
@@ -288,6 +295,7 @@ fn verify_single_fn(
                     cache_key: cache_key.to_owned(),
                     self_tier: VerificationTier::Tier2FuzzSanitized,
                     tier_ceil: VerificationTier::Tier2FuzzSanitized,
+                    bounds_proved: false,
                     backend: "esbmc".to_owned(),
                     elapsed_ms: 0,
                     notes: "verification_failed".to_owned(),
@@ -306,6 +314,7 @@ fn verify_single_fn(
                 cache_key: cache_key.to_owned(),
                 self_tier: VerificationTier::Tier2FuzzSanitized,
                 tier_ceil: VerificationTier::Tier2FuzzSanitized,
+                bounds_proved,
                 backend: "fuzz_asan".to_owned(),
                 elapsed_ms: 0,
                 notes: format!("skipped_unsupported_fuzz_sig{static_bounds_note}"),
@@ -324,6 +333,7 @@ fn verify_single_fn(
                     cache_key: cache_key.to_owned(),
                     self_tier: VerificationTier::Tier2FuzzSanitized,
                     tier_ceil: VerificationTier::Tier2FuzzSanitized,
+                    bounds_proved,
                     backend: "fuzz_asan".to_owned(),
                     elapsed_ms: 0,
                     notes,
@@ -337,6 +347,7 @@ fn verify_single_fn(
                     cache_key: cache_key.to_owned(),
                     self_tier: VerificationTier::Tier2FuzzSanitized,
                     tier_ceil: VerificationTier::Tier2FuzzSanitized,
+                    bounds_proved: false,
                     backend: "fuzz_asan".to_owned(),
                     elapsed_ms: 0,
                     notes: "fuzz_failed".to_owned(),
@@ -350,6 +361,7 @@ fn verify_single_fn(
         cache_key: cache_key.to_owned(),
         self_tier: VerificationTier::Tier2FuzzSanitized,
         tier_ceil: VerificationTier::Tier2FuzzSanitized,
+        bounds_proved,
         backend: "skipped_disabled".to_owned(),
         elapsed_ms: 0,
         notes: format!(
@@ -1078,6 +1090,7 @@ mod tests {
             cache_key: "deadbeef".to_owned(),
             self_tier: VerificationTier::Tier1SmtProved,
             tier_ceil: VerificationTier::Tier1SmtProved,
+            bounds_proved: true,
             backend: "esbmc".to_owned(),
             elapsed_ms: 12,
             notes: "proved".to_owned(),
@@ -1086,8 +1099,102 @@ mod tests {
         let loaded = load_cached_receipt(&dir, "deadbeef", "math.safe_inc").expect("load receipt");
         assert_eq!(loaded.node_id, receipt.node_id);
         assert_eq!(loaded.self_tier, VerificationTier::Tier1SmtProved);
+        assert!(loaded.bounds_proved);
         assert!(load_cached_receipt(&dir, "deadbeef", "other.fn").is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn node_receipt_bounds_proved_defaults_false_for_legacy_json() {
+        let legacy = r#"{
+            "node_id": "math.legacy",
+            "cache_key": "0123",
+            "self_tier": "Tier1SmtProved",
+            "tier_ceil": "Tier1SmtProved",
+            "backend": "esbmc",
+            "elapsed_ms": 1,
+            "notes": "proved"
+        }"#;
+        let parsed: NodeReceipt = serde_json::from_str(legacy).expect("deserialize legacy receipt");
+        assert!(!parsed.bounds_proved);
+    }
+
+    #[test]
+    fn verify_module_sets_bounds_proved_for_fn_and_false_for_non_fn() {
+        let work_dir =
+            std::env::temp_dir().join(format!("aion_verify_bounds_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&work_dir);
+        let cfg = VerifyConfig {
+            work_dir: work_dir.clone(),
+            cache_dir: None,
+            esbmc_timeout_ms: 300,
+            fuzz_runs: 100,
+            run_fuzz_fallback: false,
+            run_shadow_rustc: false,
+            run_esbmc: false,
+        };
+        let ty_node = TopNode::Struct(StructDecl {
+            lang_epoch: LANG_EPOCH,
+            id: "geom.Empty".to_owned(),
+            intent: "Empty struct".to_owned(),
+            provenance: prov(),
+            effects: vec!["pure".to_owned()],
+            align: 4,
+            fields: vec![],
+        });
+        let proved_fn = TopNode::Fn(FnNode {
+            lang_epoch: LANG_EPOCH,
+            id: "slice.first_ok".to_owned(),
+            intent: "Proved slice read".to_owned(),
+            provenance: prov(),
+            effects: vec!["pure".to_owned()],
+            fp: "strict".to_owned(),
+            max_depth: None,
+            inputs: vec![
+                Param {
+                    name: "s".to_owned(),
+                    ty: Type::Slice {
+                        elem: Box::new(Type::U32),
+                    },
+                },
+                Param {
+                    name: "i".to_owned(),
+                    ty: Type::U32,
+                },
+            ],
+            output: Param {
+                name: "out".to_owned(),
+                ty: Type::U32,
+            },
+            requires: vec![Expr::ScalarAlu {
+                op: "lt_u".to_owned(),
+                ty: Type::Bool,
+                args: vec![
+                    Expr::Ref("i".to_owned()),
+                    Expr::Field {
+                        base: Box::new(Expr::Ref("s".to_owned())),
+                        name: "len".to_owned(),
+                    },
+                ],
+                overflow: None,
+                rounding: None,
+            }],
+            ensures: vec![],
+            scalar_oracle: None,
+            body: Expr::IndexGet {
+                base: Box::new(Expr::Ref("s".to_owned())),
+                index: Box::new(Expr::Ref("i".to_owned())),
+                elem_type: Type::U32,
+            },
+        });
+        let scalar_fn = TopNode::Fn(safe_inc_fn());
+        let report = verify_module(&[ty_node, proved_fn, scalar_fn], &cfg);
+        assert!(report.passed);
+        assert_eq!(report.receipts.len(), 3);
+        assert!(!report.receipts[0].bounds_proved);
+        assert!(report.receipts[1].bounds_proved);
+        assert!(!report.receipts[2].bounds_proved);
+        let _ = fs::remove_dir_all(&work_dir);
     }
 
     #[test]
