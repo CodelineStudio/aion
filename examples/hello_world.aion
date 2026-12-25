@@ -1,0 +1,25 @@
+@epoch(1)
+@intent("Return Hello, world! as 14 UTF-8 bytes")
+@provenance(human,1,aion.init)
+@effects(pure)
+@fp(strict)
+fn demo.hello_world()->out:Array<u8,14>{
+  b"Hello, world!\n"
+}
+
+@epoch(1)
+@intent("Write UTF-8 byte slice to stdout via C ABI")
+@provenance(architect,1,aion.init)
+@effects(ffi.external)
+extern "AionAbiV1" lib(aion_std_io,"^1.0.0") sym("aion_write_stdout") trampoline(noexcept_catch_status) fn io.write_stdout(msg:Slice<u8>)->rc:i32;
+
+@epoch(1)
+@intent("Print Hello, world! via explicit ffi.external")
+@provenance(human,1,aion.init)
+@effects(ffi.external)
+@fp(strict)
+fn demo.main()->rc:i32{
+  let msg:Array<u8,14>=demo.hello_world();
+  let view:Slice<u8>=slice(msg,u32(0),u32(14),mut=false):u8;
+  return io.write_stdout(view);
+}
