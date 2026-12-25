@@ -7,8 +7,8 @@ use std::path::PathBuf;
 
 use aion_codegen_cpu::{CodegenOptions, CodegenTier};
 use aion_ir::{
-    AionDiagnostic, TopNode, compute_node_hashes, format_aion_module, parse_aion_module,
-    verify_effect_lattice, verify_specialist_lock,
+    AionDiagnostic, TopNode, compute_node_hashes, decode_b2_obj, format_aion_module,
+    format_aion_node, parse_aion_module, verify_effect_lattice, verify_specialist_lock,
 };
 use aion_verify::{VerifyConfig, verify_module};
 use serde_json::{Map, Value, json};
@@ -1254,6 +1254,18 @@ fn list_tools() -> Value {
             }
         },
         {
+            "name": "aion_decode_b2",
+            "description": "Validate and decode a canonical B2-obj JSON AST object into canonical C1t_cc .aion text.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["node"],
+                "properties": {
+                    "node": { "type": "object" }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "aion_emit_view",
             "description": "Project .aion source text into cpp23, rust, cuda, or slang view source.",
             "inputSchema": {
@@ -1286,6 +1298,7 @@ fn handle_tools_call(req_id: Value, params: &Value) -> Value {
         "aion_verify_node" => tool_verify_node(args),
         "aion_apply_specialist_edit" => tool_apply_specialist_edit(args),
         "aion_validate_b2" => tool_validate_b2(args),
+        "aion_decode_b2" => tool_decode_b2(args),
         "aion_emit_view" => tool_emit_view(args),
         other => {
             return jsonrpc_error(req_id, -32602, &format!("unknown tool: {other}"));
@@ -1450,6 +1463,15 @@ fn tool_validate_b2(args: &Value) -> Result<String, String> {
     validate_b2_obj(node)?;
     Ok(serde_json::to_string(&json!({ "ok": true }))
         .map_err(|e| format!("serialize error: {e}"))?)
+}
+
+fn tool_decode_b2(args: &Value) -> Result<String, String> {
+    let node = args
+        .get("node")
+        .ok_or_else(|| "missing object argument 'node'".to_owned())?;
+    validate_b2_obj(node)?;
+    let decoded = decode_b2_obj(node).map_err(|d| d.to_json_capped())?;
+    Ok(format_aion_node(&decoded))
 }
 
 fn tool_emit_view(args: &Value) -> Result<String, String> {
@@ -1802,6 +1824,8 @@ fn math.safe_inc(x:i32)->out:i32{
             "aion_parse_and_hash",
             "aion_verify_node",
             "aion_apply_specialist_edit",
+            "aion_validate_b2",
+            "aion_decode_b2",
             "aion_emit_view",
         ] {
             assert!(names.contains(&expected), "missing tool {expected}");
@@ -1823,5 +1847,42 @@ fn math.safe_inc(x:i32)->out:i32{
         }))
         .expect("unknown method returns error");
         assert_eq!(unknown_resp["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn jsonrpc_tools_call_decode_b2_roundtrip_and_rejects_invalid() {
+        let nodes = parse_aion_module(SAMPLE_MODULE).expect("sample parses");
+        for (idx, node) in nodes.iter().enumerate() {
+            let b2 = encode_b2_obj(node);
+            let resp = handle_jsonrpc_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 100 + idx,
+                "method": "tools/call",
+                "params": {
+                    "name": "aion_decode_b2",
+                    "arguments": { "node": b2 }
+                }
+            }))
+            .expect("tools/call aion_decode_b2 returns response");
+            assert_eq!(resp["result"]["isError"], false, "node {} failed", node.id());
+            let decoded_text = resp["result"]["content"][0]["text"]
+                .as_str()
+                .expect("text content");
+            assert_eq!(decoded_text, format_aion_node(node));
+        }
+
+        let mut invalid = encode_b2_obj(&nodes[0]);
+        invalid.as_object_mut().unwrap().remove("k");
+        let err_resp = handle_jsonrpc_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 200,
+            "method": "tools/call",
+            "params": {
+                "name": "aion_decode_b2",
+                "arguments": { "node": invalid }
+            }
+        }))
+        .expect("invalid decode returns response");
+        assert_eq!(err_resp["result"]["isError"], true);
     }
 }

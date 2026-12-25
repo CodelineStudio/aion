@@ -1,0 +1,19 @@
+@epoch(1)
+@intent("Update reflected CRC32C (Castagnoli 0x82F63B78) with one input byte")
+@provenance(human,1,aion.codec)
+@effects(pure)
+@fp(strict)
+fn codec.crc32c_byte(crc:u32,b:u8)->out:u32{
+  let mut c:u32=alu::xor<u32>(crc,alu::cast<u32>(b));
+  for k:u32 in u32(0)..u32(8){
+    let lsb:u32=alu::and<u32>(c,u32(1));
+    let shifted:u32=alu::shr_u<u32>(c,u32(1));
+    let next:u32=if(alu::ne<bool>(lsb,u32(0))){
+      alu::xor<u32>(shifted,u32(2197175160))
+    }else{
+      shifted
+    };
+    set c=next;
+  }
+  return c;
+}

@@ -13,8 +13,8 @@ use std::process::ExitCode;
 
 use aion_codegen_cpu::{CodegenOptions, CodegenTier};
 use aion_ir::{
-    TopNode, compute_node_hashes, encode_b2_obj, format_aion_module, parse_aion_module,
-    verify_effect_lattice,
+    TopNode, compute_node_hashes, decode_b2_obj, encode_b2_obj, format_aion_module,
+    load_mix_manifest, parse_aion_module, verify_effect_lattice,
 };
 use aion_verify::{VerificationTier, VerifyConfig, verify_module};
 
@@ -111,6 +111,26 @@ fn run() -> Result<(), CliError> {
                 count += 1;
             }
             println!("{{\"ok\":true,\"validated_nodes\":{count}}}");
+            Ok(())
+        }
+        "decode-b2" => {
+            let file = require_arg(&args, 1, "usage: aion decode-b2 <file.jsonl>")?;
+            let src =
+                fs::read_to_string(file).map_err(|e| format!("failed to read {file}: {e}"))?;
+            let mut nodes = Vec::new();
+            for (idx, line) in src.lines().enumerate() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let val: serde_json::Value = serde_json::from_str(line)
+                    .map_err(|e| format!("line {}: invalid JSON: {e}", idx + 1))?;
+                mcp::validate_b2_obj(&val)
+                    .map_err(|e| format!("line {}: invalid B2-obj: {e}", idx + 1))?;
+                let node = decode_b2_obj(&val)
+                    .map_err(|diag| format!("line {}: {}", idx + 1, diag.to_json_capped()))?;
+                nodes.push(node);
+            }
+            print!("{}", format_aion_module(&nodes));
             Ok(())
         }
         "spirv-check" => {
@@ -257,47 +277,28 @@ fn run() -> Result<(), CliError> {
         "build" => {
             let bopts = parse_build_args(&args[1..])?;
             let nodes = load_module(bopts.file)?;
-            verify_effect_lattice(&nodes).map_err(|diag| diag.to_json_capped())?;
-
-            let mut cg_opts = CodegenOptions {
-                opt_level: bopts.opt_level,
-                march: bopts.march,
-                default_tier: CodegenTier::Tier2FuzzSanitized,
-                node_tiers: BTreeMap::new(),
-            };
-
-            if bopts.verify {
-                let mut vcfg = VerifyConfig::default();
-                if let Some(ms) = bopts.esbmc_timeout_ms {
-                    vcfg.esbmc_timeout_ms = ms;
-                }
-                let report = verify_module(&nodes, &vcfg);
-                if !report.passed {
-                    for d in &report.diagnostics {
-                        eprintln!("{}", d.to_json_capped());
-                    }
-                    return Err(CliError::Message(format!(
-                        "verification failed ({} diagnostics); aborting build",
-                        report.diagnostics.len()
-                    )));
-                }
-                for r in &report.receipts {
-                    let cg_tier = match r.tier_ceil {
-                        VerificationTier::Tier1SmtProved => CodegenTier::Tier1SmtProved,
-                        VerificationTier::Tier2FuzzSanitized => CodegenTier::Tier2FuzzSanitized,
-                    };
-                    cg_opts.node_tiers.insert(r.node_id.clone(), cg_tier);
-                }
-            }
-
-            let built = aion_codegen_cpu::build_native_executable_with_options(
-                &nodes,
-                bopts.file,
-                &bopts.out_exe,
-                Path::new(DEFAULT_GEN_DIR),
-                &cg_opts,
-            )?;
+            let built = build_nodes(&nodes, bopts)?;
             println!("{}", built.display());
+            Ok(())
+        }
+        "build-mix" => {
+            let usage = "usage: aion build-mix <file.aim> -o <exe> [--verify] [--opt=O2|O3] [--march=<cpu>] [--esbmc-timeout-ms=N]";
+            let bopts = parse_build_args_with_usage(&args[1..], usage)?;
+            let (_manifest, nodes) = load_mix_manifest(Path::new(bopts.file))
+                .map_err(|diag| diag.to_json_capped())?;
+            let built = build_nodes(&nodes, bopts)?;
+            println!("{}", built.display());
+            Ok(())
+        }
+        "import-header" => {
+            let iopts = parse_import_header_args(&args[1..])?;
+            let nodes = aion_codegen_cpu::import_c_header(
+                Path::new(iopts.header),
+                iopts.lib_id,
+                iopts.semver,
+            )
+            .map_err(|diag| diag.to_json_capped())?;
+            print!("{}", format_aion_module(&nodes));
             Ok(())
         }
         other => {
@@ -320,6 +321,56 @@ struct BuildCliArgs<'a> {
     opt_level: String,
     march: Option<String>,
     esbmc_timeout_ms: Option<u64>,
+}
+
+struct ImportHeaderCliArgs<'a> {
+    header: &'a str,
+    lib_id: &'a str,
+    semver: &'a str,
+}
+
+fn build_nodes(nodes: &[TopNode], bopts: BuildCliArgs<'_>) -> Result<PathBuf, CliError> {
+    verify_effect_lattice(nodes).map_err(|diag| diag.to_json_capped())?;
+
+    let mut cg_opts = CodegenOptions {
+        opt_level: bopts.opt_level,
+        march: bopts.march,
+        default_tier: CodegenTier::Tier2FuzzSanitized,
+        node_tiers: BTreeMap::new(),
+    };
+
+    if bopts.verify {
+        let mut vcfg = VerifyConfig::default();
+        if let Some(ms) = bopts.esbmc_timeout_ms {
+            vcfg.esbmc_timeout_ms = ms;
+        }
+        let report = verify_module(nodes, &vcfg);
+        if !report.passed {
+            for d in &report.diagnostics {
+                eprintln!("{}", d.to_json_capped());
+            }
+            return Err(CliError::Message(format!(
+                "verification failed ({} diagnostics); aborting build",
+                report.diagnostics.len()
+            )));
+        }
+        for r in &report.receipts {
+            let cg_tier = match r.tier_ceil {
+                VerificationTier::Tier1SmtProved => CodegenTier::Tier1SmtProved,
+                VerificationTier::Tier2FuzzSanitized => CodegenTier::Tier2FuzzSanitized,
+            };
+            cg_opts.node_tiers.insert(r.node_id.clone(), cg_tier);
+        }
+    }
+
+    aion_codegen_cpu::build_native_executable_with_options(
+        nodes,
+        bopts.file,
+        &bopts.out_exe,
+        Path::new(DEFAULT_GEN_DIR),
+        &cg_opts,
+    )
+    .map_err(CliError::Message)
 }
 
 fn require_arg<'a>(args: &'a [String], idx: usize, usage: &str) -> Result<&'a str, String> {
@@ -452,6 +503,13 @@ fn parse_verify_args(rest: &[String]) -> Result<VerifyCliArgs<'_>, String> {
 
 fn parse_build_args(rest: &[String]) -> Result<BuildCliArgs<'_>, String> {
     let usage = "usage: aion build <file.aion> -o <exe> [--verify] [--opt=O2|O3] [--march=<cpu>] [--esbmc-timeout-ms=N]";
+    parse_build_args_with_usage(rest, usage)
+}
+
+fn parse_build_args_with_usage<'a>(
+    rest: &'a [String],
+    usage: &str,
+) -> Result<BuildCliArgs<'a>, String> {
     let mut file: Option<&str> = None;
     let mut out_exe: Option<PathBuf> = None;
     let mut verify = false;
@@ -512,6 +570,59 @@ fn parse_build_args(rest: &[String]) -> Result<BuildCliArgs<'_>, String> {
     })
 }
 
+fn parse_import_header_args(rest: &[String]) -> Result<ImportHeaderCliArgs<'_>, String> {
+    let usage = "usage: aion import-header <foo.h> --lib=<id> --semver=<range>";
+    let mut header: Option<&str> = None;
+    let mut lib_id: Option<&str> = None;
+    let mut semver: Option<&str> = None;
+    let mut i = 0;
+    while i < rest.len() {
+        let arg = rest[i].as_str();
+        if let Some(val) = arg.strip_prefix("--lib=") {
+            if val.is_empty() {
+                return Err("--lib value must not be empty".to_owned());
+            }
+            lib_id = Some(val);
+            i += 1;
+        } else if arg == "--lib" {
+            let val = rest.get(i + 1).ok_or_else(|| usage.to_owned())?;
+            if val.is_empty() {
+                return Err("--lib value must not be empty".to_owned());
+            }
+            lib_id = Some(val.as_str());
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--semver=") {
+            if val.is_empty() {
+                return Err("--semver value must not be empty".to_owned());
+            }
+            semver = Some(val);
+            i += 1;
+        } else if arg == "--semver" {
+            let val = rest.get(i + 1).ok_or_else(|| usage.to_owned())?;
+            if val.is_empty() {
+                return Err("--semver value must not be empty".to_owned());
+            }
+            semver = Some(val.as_str());
+            i += 2;
+        } else if arg.starts_with('-') {
+            return Err(format!("unexpected flag '{arg}' ({usage})"));
+        } else if header.is_none() {
+            header = Some(arg);
+            i += 1;
+        } else {
+            return Err(format!("unexpected positional argument '{arg}' ({usage})"));
+        }
+    }
+    let header = header.ok_or_else(|| usage.to_owned())?;
+    let lib_id = lib_id.ok_or_else(|| format!("missing --lib=<id> ({usage})"))?;
+    let semver = semver.ok_or_else(|| format!("missing --semver=<range> ({usage})"))?;
+    Ok(ImportHeaderCliArgs {
+        header,
+        lib_id,
+        semver,
+    })
+}
+
 fn parse_u64_flag(flag: &str, val: &str) -> Result<u64, String> {
     val.parse::<u64>()
         .map_err(|_| format!("invalid integer for {flag}: '{val}'"))
@@ -536,6 +647,7 @@ fn print_usage() {
     eprintln!("  aion hash <file.aion>");
     eprintln!("  aion b2 <file.aion>");
     eprintln!("  aion validate-b2 <file.jsonl>");
+    eprintln!("  aion decode-b2 <file.jsonl>");
     eprintln!("  aion schema");
     eprintln!("  aion mcp");
     eprintln!("  aion probe");
@@ -545,4 +657,6 @@ fn print_usage() {
     eprintln!("  aion gpu-check <file.aion> [--mem-cap-mb=1536]");
     eprintln!("  aion verify <file.aion> [--esbmc-timeout-ms=N] [--no-fuzz] [--no-esbmc] [--no-shadow] [--json]");
     eprintln!("  aion build <file.aion> -o <exe> [--verify] [--opt=O2|O3] [--march=<cpu>] [--esbmc-timeout-ms=N]");
+    eprintln!("  aion build-mix <file.aim> -o <exe> [--verify] [--opt=O2|O3] [--march=<cpu>] [--esbmc-timeout-ms=N]");
+    eprintln!("  aion import-header <foo.h> --lib=<id> --semver=<range>");
 }
