@@ -17,7 +17,7 @@
 | `T09` | 9 | `docs/brainstorms/01_silicon_variants_and_residency.md` | brainstorm | minor | spec:green |
 | `T10` | 10 | `docs/rfcs/RFC-001_canonical_ast_and_containers.md` | rfc | major | spec:green |
 | `T11` | 11 | `docs/rfcs/RFC-002_memory_model_and_shadow_borrow.md` | rfc | major | spec:green |
-| `T12` | 12 | `docs/rfcs/RFC-003_verification_calculus_and_effects.md` | rfc | major | pending |
+| `T12` | 12 | `docs/rfcs/RFC-003_verification_calculus_and_effects.md` | rfc | major | awaiting:/approve |
 | `T13` | 13 | `docs/rfcs/RFC-004_projections_and_advisory_diffs.md` | rfc | major | spec:green |
 | `T14` | 14 | `docs/rfcs/RFC-005_mcp_roles_and_diagnostics.md` | rfc | minor | spec:green |
 | `T15` | 15 | `docs/rfcs/RFC-006_cpp_bridge_and_assimilation.md` | rfc | major | pending |
