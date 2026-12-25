@@ -43,7 +43,7 @@
 | `#35` | 35 | `docs/specs/SPEC-FLIGHT-RECORDER.md` | spec | minor | spec:green |
 | `#37` | 37 | `docs/specs/SPEC-DIFF-LIFT.md` | spec | minor | spec:green |
 | `#38` | 38 | `docs/specs/SPEC-PROJECTION-DIAG-MAP.md` | spec | minor | spec:green |
-| `#39` | 39 | `docs/specs/SPEC-AIB-LARGE-LUT.md` | spec | minor | pending |
+| `#39` | 39 | `docs/specs/SPEC-AIB-LARGE-LUT.md` | spec | minor | spec:green |
 
 ## Milestone Epics
 - `T01` (#1): [Epic] v0.1.0 — Canonical Graph Core, Dual C++23/Rust Emitter & Role-Isolated MCP
