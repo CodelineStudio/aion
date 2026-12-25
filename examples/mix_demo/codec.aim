@@ -1,0 +1,1 @@
+{"lang_epoch":1,"name":"demo.crc32c_mix","nodes":["crc32c_byte.ain","crc32c.ain"],"tags":["codec","crc32c"]}
