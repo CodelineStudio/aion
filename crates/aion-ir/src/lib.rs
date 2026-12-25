@@ -15,6 +15,10 @@ pub use parser::parse_aion_module;
 pub const LANG_EPOCH: u32 = 1;
 pub const MAX_AST_DEPTH: usize = 64;
 pub const MAX_BYTE_LIT_LEN: usize = 4096;
+pub const MAX_ITERS_CAP: u32 = 65_536;
+pub const MAX_UNROLL_CAP: u32 = 16;
+pub const MAX_DEPTH_CAP: u32 = 32;
+pub const WHILE_FUEL_CAP: u32 = 16_777_216;
 
 const MAX_DIAG_JSON_BYTES: usize = 250;
 
@@ -154,6 +158,54 @@ pub enum ScalarLit {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Pattern {
+    Wild,
+    Bind(String),
+    Lit(ScalarLit),
+    Enum {
+        enum_id: String,
+        variant: String,
+        payload: Option<Box<Pattern>>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatchArm {
+    pub pat: Pattern,
+    pub body: Expr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructDecl {
+    pub lang_epoch: u32,
+    pub id: String,
+    pub intent: String,
+    pub provenance: Provenance,
+    pub effects: Vec<String>,
+    pub align: u32,
+    pub fields: Vec<Param>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnumVariant {
+    pub name: String,
+    pub tag: i64,
+    pub payload: Option<Type>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnumDecl {
+    pub lang_epoch: u32,
+    pub id: String,
+    pub intent: String,
+    pub provenance: Provenance,
+    pub effects: Vec<String>,
+    pub tag_type: Type,
+    pub exhaustive: bool,
+    pub variants: Vec<EnumVariant>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Expr {
     Unit,
     Ref(String),
@@ -200,6 +252,57 @@ pub enum Expr {
         stmts: Vec<Expr>,
         tail: Option<Box<Expr>>,
     },
+    StructLit {
+        struct_id: String,
+        fields: Vec<(String, Expr)>,
+    },
+    Field {
+        base: Box<Expr>,
+        name: String,
+    },
+    EnumLit {
+        enum_id: String,
+        variant: String,
+        payload: Option<Box<Expr>>,
+    },
+    Match {
+        scrutinee: Box<Expr>,
+        arms: Vec<MatchArm>,
+    },
+    IndexGet {
+        base: Box<Expr>,
+        index: Box<Expr>,
+        elem_type: Type,
+    },
+    SetMut {
+        target: String,
+        field: Option<String>,
+        index: Option<Box<Expr>>,
+        val: Box<Expr>,
+        body: Box<Expr>,
+    },
+    ForRange {
+        var: String,
+        ty: Type,
+        start: Box<Expr>,
+        end: Box<Expr>,
+        step: Option<Box<Expr>>,
+        unroll: Option<u32>,
+        invariant: Option<Box<Expr>>,
+        decreases: Option<Box<Expr>>,
+        body: Box<Expr>,
+    },
+    While {
+        max_iters: u32,
+        invariant: Option<Box<Expr>>,
+        decreases: Box<Expr>,
+        cond: Box<Expr>,
+        body: Box<Expr>,
+    },
+    Break,
+    Continue,
+    Assert(Box<Expr>),
+    Unreachable,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -210,8 +313,12 @@ pub struct FnNode {
     pub provenance: Provenance,
     pub effects: Vec<String>,
     pub fp: String,
+    pub max_depth: Option<u32>,
     pub inputs: Vec<Param>,
     pub output: Param,
+    pub requires: Vec<Expr>,
+    pub ensures: Vec<Expr>,
+    pub scalar_oracle: Option<Expr>,
     pub body: Expr,
 }
 
@@ -237,6 +344,8 @@ pub struct ExternCppNode {
 pub enum TopNode {
     Fn(FnNode),
     ExternCpp(ExternCppNode),
+    Struct(StructDecl),
+    Enum(EnumDecl),
 }
 
 impl TopNode {
@@ -244,6 +353,8 @@ impl TopNode {
         match self {
             TopNode::Fn(f) => &f.id,
             TopNode::ExternCpp(e) => &e.id,
+            TopNode::Struct(s) => &s.id,
+            TopNode::Enum(e) => &e.id,
         }
     }
 
@@ -251,6 +362,8 @@ impl TopNode {
         match self {
             TopNode::Fn(f) => &f.effects,
             TopNode::ExternCpp(e) => &e.effects,
+            TopNode::Struct(s) => &s.effects,
+            TopNode::Enum(e) => &e.effects,
         }
     }
 }
@@ -527,5 +640,282 @@ fn test.mix(x:f32,gain:f32,bias:f32)->out:f32{
 ";
         let nodes = parse_aion_module(src).expect("complex fn parses");
         assert_eq!(format_aion_module(&nodes), src);
+    }
+
+    #[test]
+    fn wave1_policy_hash_preserved() {
+        let nodes = parse_aion_module(HELLO_MODULE).expect("hello module parses");
+        let h = compute_node_hashes(&nodes[0]);
+        assert_eq!(
+            h.policy_hash,
+            "c253a8753412bf2db76d99a23fa45d39ca94d3d3f0432aadf7fd896c61ea8975"
+        );
+    }
+
+    #[test]
+    fn wave2_struct_enum_match_round_trip() {
+        let src = "\
+@epoch(1)
+@intent(\"2D float vector\")
+@provenance(human,1,aion.test)
+@effects(pure)
+struct pkg.Vec2 align(8){
+  x:f32,
+  y:f32,
+}
+
+@epoch(1)
+@intent(\"State machine enum\")
+@provenance(human,1,aion.test)
+@effects(pure)
+enum pkg.State:u8{
+  Idle=0,
+  Running(u32)=1,
+}
+
+@epoch(1)
+@intent(\"Non-exhaustive enum\")
+@provenance(human,1,aion.test)
+@effects(pure)
+@exhaustive(false)
+enum pkg.ExtCode:i16{
+  Ok=0,
+  Err=-1,
+}
+
+@epoch(1)
+@intent(\"Construct struct and match enum\")
+@provenance(human,1,aion.test)
+@effects(pure)
+@fp(strict)
+@max_depth(8)
+@requires(alu::ge_s<bool>(x,i32(0)))
+@ensures(alu::ge_s<bool>(out,i32(0)))
+@oracle{alu::add<i32>(x,i32(1))[overflow=trap]}
+fn pkg.step(x:i32,s:pkg.State)->out:i32{
+  let p:pkg.Vec2=pkg.Vec2{x:f32(1.0),y:f32(2.0)};
+  let px:f32=p.x;
+  let idle:pkg.State=pkg.State::Idle;
+  let run:pkg.State=pkg.State::Running(u32(7));
+  match(s){
+    pkg.State::Idle=>{
+      return i32(0);
+    },
+    pkg.State::Running(v)=>alu::add<i32>(x,alu::cast<i32>(v))[overflow=trap],
+  }
+}
+";
+        let nodes = parse_aion_module(src).expect("wave2 struct/enum/match parses");
+        assert_eq!(nodes.len(), 4);
+        let formatted = format_aion_module(&nodes);
+        assert_eq!(formatted, src);
+        let reparsed = parse_aion_module(&formatted).expect("reparses");
+        assert_eq!(reparsed, nodes);
+        assert!(!formatted.contains('\t'));
+        assert!(!formatted.contains('\r'));
+    }
+
+    #[test]
+    fn wave2_loops_mut_index_assert_unreachable_round_trip() {
+        let src = "\
+@epoch(1)
+@intent(\"Bounded loops, mutation, indexing, assert, unreachable\")
+@provenance(human,1,aion.test)
+@effects(mem.arg_mut)
+@fp(strict)
+fn pkg.loops(s:SliceMut<u32>,n:u32)->out:u32{
+  let mut acc:u32=u32(0);
+  let slen:u64=s.len;
+  assert(alu::ge_u<bool>(slen,alu::cast<u64>(n)));
+  for i:u32 in u32(0)..n step u32(1) @unroll(4) @invariant(alu::le_u<bool>(i,n)) @decreases(alu::sub<u32>(n,i)[overflow=trap]){
+    let cur:u32=s[i]:u32;
+    set acc=alu::add<u32>(acc,cur)[overflow=trap];
+    set s[i]=acc;
+    if(alu::eq<bool>(cur,u32(99))){
+      break;
+    }
+    if(alu::eq<bool>(cur,u32(0))){
+      continue;
+    }
+  }
+  let mut k:u32=n;
+  @max_iters(1024)
+  @invariant(alu::le_u<bool>(k,n))
+  @decreases(k)
+  while(alu::gt_u<bool>(k,u32(0))){
+    set k=alu::sub<u32>(k,u32(1))[overflow=trap];
+  }
+  if(alu::gt_u<bool>(acc,u32(1000000))){
+    unreachable();
+  }
+  return acc;
+}
+";
+        let nodes = parse_aion_module(src).expect("wave2 loops module parses");
+        let formatted = format_aion_module(&nodes);
+        assert_eq!(formatted, src);
+        let reparsed = parse_aion_module(&formatted).expect("reparses");
+        assert_eq!(reparsed, nodes);
+    }
+
+    #[test]
+    fn wave2_validation_diagnostics() {
+        let base_fn = |body: &str, attrs: &str, eff: &str| {
+            format!(
+                "@epoch(1)\n@intent(\"t\")\n@provenance(human,1,t)\n@effects({eff})\n@fp(strict)\n{attrs}fn t.f(x:i32)->out:i32{{\n{body}\n}}\n"
+            )
+        };
+
+        // MAX_ITERS_CAP_EXCEEDED
+        let too_many_iters = base_fn(
+            "  @max_iters(65537)\n  @decreases(x)\n  while(alu::gt_s<bool>(x,i32(0))){\n    break;\n  }\n  return i32(0);",
+            "",
+            "pure",
+        );
+        assert_eq!(
+            parse_aion_module(&too_many_iters).unwrap_err().error_code,
+            "MAX_ITERS_CAP_EXCEEDED"
+        );
+
+        // MAX_DEPTH_EXCEEDED
+        let too_deep = base_fn("  return x;", "@max_depth(33)\n", "pure");
+        assert_eq!(
+            parse_aion_module(&too_deep).unwrap_err().error_code,
+            "MAX_DEPTH_EXCEEDED"
+        );
+
+        // BREAK_OUTSIDE_LOOP
+        let bad_break = base_fn("  break;\n  return x;", "", "pure");
+        assert_eq!(
+            parse_aion_module(&bad_break).unwrap_err().error_code,
+            "BREAK_OUTSIDE_LOOP"
+        );
+
+        // CONTINUE_OUTSIDE_LOOP
+        let bad_cont = base_fn("  continue;\n  return x;", "", "pure");
+        assert_eq!(
+            parse_aion_module(&bad_cont).unwrap_err().error_code,
+            "CONTINUE_OUTSIDE_LOOP"
+        );
+
+        // UNINITIALIZED_RETURN
+        let no_ret = base_fn("  if(alu::gt_s<bool>(x,i32(0))){\n    return x;\n  }", "", "pure");
+        assert_eq!(
+            parse_aion_module(&no_ret).unwrap_err().error_code,
+            "UNINITIALIZED_RETURN"
+        );
+
+        // SHADOWED_BINDING
+        let shadowed = base_fn("  let x:i32=i32(1);\n  return x;", "", "pure");
+        assert_eq!(
+            parse_aion_module(&shadowed).unwrap_err().error_code,
+            "SHADOWED_BINDING"
+        );
+
+        // RESERVED_KEYWORD_BINDING
+        let reserved = base_fn("  let __tmp:i32=i32(1);\n  return __tmp;", "", "pure");
+        assert_eq!(
+            parse_aion_module(&reserved).unwrap_err().error_code,
+            "RESERVED_KEYWORD_BINDING"
+        );
+
+        // MEM_ARG_MUT_MISSING
+        let missing_mut_eff = base_fn("  set x=i32(1);\n  return x;", "", "pure");
+        assert_eq!(
+            parse_aion_module(&missing_mut_eff).unwrap_err().error_code,
+            "MEM_ARG_MUT_MISSING"
+        );
+
+        // ForRange step overflow=wrap rejection
+        let bad_step = base_fn(
+            "  for i:u32 in u32(0)..u32(10) step alu::add<u32>(u32(1),u32(0))[overflow=wrap]{\n    break;\n  }\n  return x;",
+            "",
+            "pure",
+        );
+        assert_eq!(
+            parse_aion_module(&bad_step).unwrap_err().error_code,
+            "FOR_STEP_OVERFLOW_WRAP"
+        );
+    }
+
+    #[test]
+    fn wave2_hash_separation_contract_oracle_body() {
+        let src = "\
+@epoch(1)
+@intent(\"Hash separation test\")
+@provenance(human,1,t)
+@effects(pure)
+@fp(strict)
+@requires(alu::ge_s<bool>(x,i32(0)))
+@ensures(alu::gt_s<bool>(out,i32(0)))
+@oracle{alu::add<i32>(x,i32(1))[overflow=trap]}
+fn t.inc(x:i32)->out:i32{
+  return alu::add<i32>(x,i32(1))[overflow=trap];
+}
+";
+        let base_nodes = parse_aion_module(src).unwrap();
+        let base_h = compute_node_hashes(&base_nodes[0]);
+
+        // Changing requires changes contract_hash only.
+        let mut req_mod = base_nodes[0].clone();
+        if let TopNode::Fn(f) = &mut req_mod {
+            f.requires.push(Expr::Lit(ScalarLit::Bool(true)));
+        }
+        let req_h = compute_node_hashes(&req_mod);
+        assert_ne!(req_h.contract_hash, base_h.contract_hash);
+        assert_eq!(req_h.oracle_hash, base_h.oracle_hash);
+        assert_eq!(req_h.body_hash, base_h.body_hash);
+
+        // Changing scalar_oracle changes oracle_hash only.
+        let mut or_mod = base_nodes[0].clone();
+        if let TopNode::Fn(f) = &mut or_mod {
+            f.scalar_oracle = Some(Expr::Ref("x".to_string()));
+        }
+        let or_h = compute_node_hashes(&or_mod);
+        assert_eq!(or_h.contract_hash, base_h.contract_hash);
+        assert_ne!(or_h.oracle_hash, base_h.oracle_hash);
+        assert_eq!(or_h.body_hash, base_h.body_hash);
+
+        // Changing body changes body_hash only.
+        let mut body_mod = base_nodes[0].clone();
+        if let TopNode::Fn(f) = &mut body_mod {
+            f.body = Expr::Return(Box::new(Expr::Ref("x".to_string())));
+        }
+        let body_h = compute_node_hashes(&body_mod);
+        assert_eq!(body_h.contract_hash, base_h.contract_hash);
+        assert_eq!(body_h.oracle_hash, base_h.oracle_hash);
+        assert_ne!(body_h.body_hash, base_h.body_hash);
+    }
+
+    #[test]
+    fn wave2_effect_lattice_walks_new_exprs() {
+        let src = "\
+@epoch(1)
+@intent(\"FFI helper\")
+@provenance(architect,1,t)
+@effects(ffi.external)
+extern \"AionAbiV1\" lib(aion_std_io,\"^1.0.0\") sym(\"aion_ping\") trampoline(noexcept_catch_status) fn io.ping(x:i32)->rc:i32;
+
+@epoch(1)
+@intent(\"Pure caller hiding ffi call inside while loop\")
+@provenance(human,1,t)
+@effects(pure)
+@fp(strict)
+fn t.bad(n:u32)->rc:i32{
+  let mut k:u32=n;
+  @max_iters(16)
+  @decreases(k)
+  while(alu::gt_u<bool>(k,u32(0))){
+    assert(alu::eq<bool>(io.ping(i32(0)),i32(0)));
+    set k=alu::sub<u32>(k,u32(1))[overflow=trap];
+  }
+  return i32(0);
+}
+";
+        let nodes = parse_aion_module(src).expect("parses");
+        assert_eq!(
+            verify_effect_lattice(&nodes).unwrap_err().error_code,
+            "EFFECT_VIOLATION"
+        );
     }
 }

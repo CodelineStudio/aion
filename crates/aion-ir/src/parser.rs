@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //! Zero-significant-whitespace lexer and recursive-descent parser for canonical `C1t_cc` `.aion`.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::{
-    AionDiagnostic, Expr, ExternCppNode, FnNode, MAX_AST_DEPTH, MAX_BYTE_LIT_LEN, Param,
-    Provenance, ScalarLit, TopNode, Type,
+    AionDiagnostic, EnumDecl, EnumVariant, Expr, ExternCppNode, FnNode, MAX_AST_DEPTH,
+    MAX_BYTE_LIT_LEN, MAX_DEPTH_CAP, MAX_ITERS_CAP, MAX_UNROLL_CAP, MatchArm, Param, Pattern,
+    Provenance, ScalarLit, StructDecl, TopNode, Type,
 };
 
 const VALID_EFFECTS: &[&str] = &[
@@ -33,7 +36,10 @@ enum TokenKind {
     Semi,
     Colon,
     ColonColon,
+    Dot,
+    DotDot,
     Arrow,
+    FatArrow,
     Eq,
     Ident(String),
     StringLit(String),
@@ -157,8 +163,22 @@ fn lex(src: &str) -> Result<Vec<Token>, AionDiagnostic> {
                 i += 1;
             }
             b'=' => {
-                tokens.push(Token { kind: TokenKind::Eq, pos: start });
-                i += 1;
+                if i + 1 < bytes.len() && bytes[i + 1] == b'>' {
+                    tokens.push(Token { kind: TokenKind::FatArrow, pos: start });
+                    i += 2;
+                } else {
+                    tokens.push(Token { kind: TokenKind::Eq, pos: start });
+                    i += 1;
+                }
+            }
+            b'.' => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'.' {
+                    tokens.push(Token { kind: TokenKind::DotDot, pos: start });
+                    i += 2;
+                } else {
+                    tokens.push(Token { kind: TokenKind::Dot, pos: start });
+                    i += 1;
+                }
             }
             b':' => {
                 if i + 1 < bytes.len() && bytes[i + 1] == b':' {
@@ -553,6 +573,11 @@ struct NodeAttrs {
     provenance: Option<Provenance>,
     effects: Option<Vec<String>>,
     fp: Option<String>,
+    max_depth: Option<u32>,
+    requires: Vec<Expr>,
+    ensures: Vec<Expr>,
+    scalar_oracle: Option<Expr>,
+    exhaustive: Option<bool>,
 }
 
 enum BlockItem {
@@ -560,6 +585,12 @@ enum BlockItem {
         name: String,
         is_mut: bool,
         ty: Type,
+        val: Expr,
+    },
+    SetMut {
+        target: String,
+        field: Option<String>,
+        index: Option<Box<Expr>>,
         val: Expr,
     },
     Stmt(Expr),
@@ -688,11 +719,17 @@ impl Parser {
                 TokenKind::Ident(kw) if kw == "extern" => {
                     nodes.push(TopNode::ExternCpp(self.parse_extern(attrs)?));
                 }
+                TokenKind::Ident(kw) if kw == "struct" => {
+                    nodes.push(TopNode::Struct(self.parse_struct(attrs)?));
+                }
+                TokenKind::Ident(kw) if kw == "enum" => {
+                    nodes.push(TopNode::Enum(self.parse_enum(attrs)?));
+                }
                 other => {
                     return Err(self.err(
                         "EXPECTED_TOP_DECL",
-                        &format!("expected 'fn' or 'extern', got {other:?}"),
-                        "add_fn_or_extern_decl",
+                        &format!("expected 'fn', 'extern', 'struct', or 'enum', got {other:?}"),
+                        "add_top_level_decl",
                     ));
                 }
             }
@@ -705,6 +742,16 @@ impl Parser {
         while matches!(self.peek_kind(), TokenKind::At) {
             self.next(); // consume '@'
             let name = self.expect_ident()?;
+            if name == "oracle" {
+                if attrs.scalar_oracle.is_some() {
+                    return Err(self.err("DUPLICATE_ATTR", "duplicate @oracle", "remove_duplicate_attr"));
+                }
+                self.expect(&TokenKind::LBrace, "add_oracle_lbrace")?;
+                let expr = self.parse_expr(1)?;
+                self.expect(&TokenKind::RBrace, "add_oracle_rbrace")?;
+                attrs.scalar_oracle = Some(expr);
+                continue;
+            }
             self.expect(&TokenKind::LParen, "add_attr_lparen")?;
             match name.as_str() {
                 "epoch" => {
@@ -794,6 +841,32 @@ impl Parser {
                     }
                     attrs.fp = Some(mode);
                 }
+                "max_depth" => {
+                    if attrs.max_depth.is_some() {
+                        return Err(self.err("DUPLICATE_ATTR", "duplicate @max_depth", "remove_duplicate_attr"));
+                    }
+                    let md = self.expect_u32()?;
+                    if md == 0 || md > MAX_DEPTH_CAP {
+                        return Err(self.err(
+                            "MAX_DEPTH_EXCEEDED",
+                            &format!("@max_depth({md}) must be in 1..={MAX_DEPTH_CAP}"),
+                            "clamp_max_depth",
+                        ));
+                    }
+                    attrs.max_depth = Some(md);
+                }
+                "requires" => {
+                    attrs.requires.push(self.parse_expr(1)?);
+                }
+                "ensures" => {
+                    attrs.ensures.push(self.parse_expr(1)?);
+                }
+                "exhaustive" => {
+                    if attrs.exhaustive.is_some() {
+                        return Err(self.err("DUPLICATE_ATTR", "duplicate @exhaustive", "remove_duplicate_attr"));
+                    }
+                    attrs.exhaustive = Some(self.parse_bool_ident()?);
+                }
                 other => {
                     return Err(self.err(
                         "UNKNOWN_ATTR",
@@ -875,6 +948,13 @@ impl Parser {
             self.err("MISSING_ATTR", "missing required @effects", "add_effects_attr")
         })?;
         let fp = attrs.fp.unwrap_or_else(|| "strict".to_string());
+        if attrs.exhaustive.is_some() {
+            return Err(self.err(
+                "INVALID_ATTR",
+                "@exhaustive is only valid on enum declarations",
+                "remove_exhaustive_attr",
+            ));
+        }
 
         let inputs = self.parse_params()?;
         let output = self.parse_output_param()?;
@@ -889,9 +969,216 @@ impl Parser {
             provenance,
             effects,
             fp,
+            max_depth: attrs.max_depth,
             inputs,
             output,
+            requires: attrs.requires,
+            ensures: attrs.ensures,
+            scalar_oracle: attrs.scalar_oracle,
             body,
+        })
+    }
+
+    fn parse_struct(&mut self, attrs: NodeAttrs) -> Result<StructDecl, AionDiagnostic> {
+        self.next(); // consume 'struct'
+        let id = self.expect_ident()?;
+        self.cur_node_id = id.clone();
+
+        let lang_epoch = attrs.epoch.ok_or_else(|| {
+            self.err("MISSING_ATTR", "missing required @epoch", "add_epoch_attr")
+        })?;
+        let intent = attrs.intent.ok_or_else(|| {
+            self.err("MISSING_ATTR", "missing required @intent", "add_intent_attr")
+        })?;
+        let provenance = attrs.provenance.ok_or_else(|| {
+            self.err("MISSING_ATTR", "missing required @provenance", "add_provenance_attr")
+        })?;
+        let effects = attrs.effects.ok_or_else(|| {
+            self.err("MISSING_ATTR", "missing required @effects", "add_effects_attr")
+        })?;
+        if effects != ["pure"] {
+            return Err(self.err(
+                "INVALID_EFFECTS",
+                "struct declaration must have @effects(pure)",
+                "set_effects_pure",
+            ));
+        }
+        if attrs.fp.is_some()
+            || attrs.max_depth.is_some()
+            || !attrs.requires.is_empty()
+            || !attrs.ensures.is_empty()
+            || attrs.scalar_oracle.is_some()
+            || attrs.exhaustive.is_some()
+        {
+            return Err(self.err(
+                "INVALID_ATTR",
+                "invalid attribute on struct declaration",
+                "remove_unsupported_attr",
+            ));
+        }
+
+        let kw_align = self.expect_ident()?;
+        if kw_align != "align" {
+            return Err(self.err("EXPECTED_ALIGN", "expected 'align(N)'", "add_align_clause"));
+        }
+        self.expect(&TokenKind::LParen, "add_align_lparen")?;
+        let align = self.expect_u32()?;
+        self.expect(&TokenKind::RParen, "add_align_rparen")?;
+        if !(1..=4096).contains(&align) || !align.is_power_of_two() {
+            return Err(self.err(
+                "INVALID_ALIGN",
+                &format!("struct align({align}) must be a power of 2 in 1..=4096"),
+                "use_power_of_two_align",
+            ));
+        }
+
+        self.expect(&TokenKind::LBrace, "add_struct_lbrace")?;
+        let mut fields = Vec::new();
+        let mut seen = BTreeSet::new();
+        while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
+            let name = self.expect_ident()?;
+            check_not_reserved(&name, &self.cur_node_id)?;
+            if !seen.insert(name.clone()) {
+                return Err(self.err(
+                    "DUPLICATE_FIELD",
+                    &format!("duplicate struct field '{name}'"),
+                    "rename_duplicate_field",
+                ));
+            }
+            self.expect(&TokenKind::Colon, "add_field_colon")?;
+            let ty = self.parse_type(1)?;
+            fields.push(Param { name, ty });
+            if matches!(self.peek_kind(), TokenKind::Comma) {
+                self.next();
+            } else {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RBrace, "add_struct_rbrace")?;
+        if fields.is_empty() {
+            return Err(self.err(
+                "EMPTY_STRUCT",
+                "struct must declare at least one field",
+                "add_struct_field",
+            ));
+        }
+
+        Ok(StructDecl {
+            lang_epoch,
+            id,
+            intent,
+            provenance,
+            effects,
+            align,
+            fields,
+        })
+    }
+
+    fn parse_enum(&mut self, attrs: NodeAttrs) -> Result<EnumDecl, AionDiagnostic> {
+        self.next(); // consume 'enum'
+        let id = self.expect_ident()?;
+        self.cur_node_id = id.clone();
+
+        let lang_epoch = attrs.epoch.ok_or_else(|| {
+            self.err("MISSING_ATTR", "missing required @epoch", "add_epoch_attr")
+        })?;
+        let intent = attrs.intent.ok_or_else(|| {
+            self.err("MISSING_ATTR", "missing required @intent", "add_intent_attr")
+        })?;
+        let provenance = attrs.provenance.ok_or_else(|| {
+            self.err("MISSING_ATTR", "missing required @provenance", "add_provenance_attr")
+        })?;
+        let effects = attrs.effects.ok_or_else(|| {
+            self.err("MISSING_ATTR", "missing required @effects", "add_effects_attr")
+        })?;
+        if effects != ["pure"] {
+            return Err(self.err(
+                "INVALID_EFFECTS",
+                "enum declaration must have @effects(pure)",
+                "set_effects_pure",
+            ));
+        }
+        if attrs.fp.is_some()
+            || attrs.max_depth.is_some()
+            || !attrs.requires.is_empty()
+            || !attrs.ensures.is_empty()
+            || attrs.scalar_oracle.is_some()
+        {
+            return Err(self.err(
+                "INVALID_ATTR",
+                "invalid attribute on enum declaration",
+                "remove_unsupported_attr",
+            ));
+        }
+        let exhaustive = attrs.exhaustive.unwrap_or(true);
+
+        self.expect(&TokenKind::Colon, "add_enum_tag_colon")?;
+        let tag_type = self.parse_type(1)?;
+        if !is_int_type(&tag_type) {
+            return Err(self.err(
+                "INVALID_TAG_TYPE",
+                "enum tag type must be an integer type",
+                "use_int_tag_type",
+            ));
+        }
+
+        self.expect(&TokenKind::LBrace, "add_enum_lbrace")?;
+        let mut variants = Vec::new();
+        let mut seen_names = BTreeSet::new();
+        let mut seen_tags = BTreeSet::new();
+        while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
+            let name = self.expect_ident()?;
+            check_not_reserved(&name, &self.cur_node_id)?;
+            if !seen_names.insert(name.clone()) {
+                return Err(self.err(
+                    "DUPLICATE_VARIANT",
+                    &format!("duplicate enum variant '{name}'"),
+                    "rename_duplicate_variant",
+                ));
+            }
+            let payload = if matches!(self.peek_kind(), TokenKind::LParen) {
+                self.next();
+                let pt = self.parse_type(1)?;
+                self.expect(&TokenKind::RParen, "add_variant_rparen")?;
+                Some(pt)
+            } else {
+                None
+            };
+            self.expect(&TokenKind::Eq, "add_variant_tag_eq")?;
+            let tag_tok = self.next();
+            let tag = parse_int(&tag_tok, "i64", &self.cur_node_id)?;
+            if !seen_tags.insert(tag) {
+                return Err(self.err(
+                    "DUPLICATE_TAG",
+                    &format!("duplicate enum tag '{tag}'"),
+                    "use_unique_tag",
+                ));
+            }
+            variants.push(EnumVariant { name, tag, payload });
+            if matches!(self.peek_kind(), TokenKind::Comma) {
+                self.next();
+            } else {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RBrace, "add_enum_rbrace")?;
+        if variants.is_empty() {
+            return Err(self.err(
+                "EMPTY_ENUM",
+                "enum must declare at least one variant",
+                "add_enum_variant",
+            ));
+        }
+
+        Ok(EnumDecl {
+            lang_epoch,
+            id,
+            intent,
+            provenance,
+            effects,
+            tag_type,
+            exhaustive,
+            variants,
         })
     }
 
@@ -973,6 +1260,18 @@ impl Parser {
                 "MISSING_FFI_EFFECT",
                 "extern node must declare 'ffi.external' effect",
                 "add_ffi_external_effect",
+            ));
+        }
+        if attrs.max_depth.is_some()
+            || !attrs.requires.is_empty()
+            || !attrs.ensures.is_empty()
+            || attrs.scalar_oracle.is_some()
+            || attrs.exhaustive.is_some()
+        {
+            return Err(self.err(
+                "INVALID_ATTR",
+                "invalid attribute on extern declaration",
+                "remove_unsupported_attr",
             ));
         }
 
@@ -1084,6 +1383,36 @@ impl Parser {
                         val,
                     });
                 }
+                TokenKind::Ident(kw) if kw == "set" => {
+                    self.next(); // consume 'set'
+                    let raw = self.expect_ident()?;
+                    let (target, mut field) = if let Some((t, f)) = raw.split_once('.') {
+                        (t.to_string(), Some(f.to_string()))
+                    } else {
+                        (raw, None)
+                    };
+                    if field.is_none() && matches!(self.peek_kind(), TokenKind::Dot) {
+                        self.next();
+                        field = Some(self.expect_ident()?);
+                    }
+                    let index = if matches!(self.peek_kind(), TokenKind::LBracket) {
+                        self.next();
+                        let idx = self.parse_expr(depth + 1)?;
+                        self.expect(&TokenKind::RBracket, "add_set_index_rbracket")?;
+                        Some(Box::new(idx))
+                    } else {
+                        None
+                    };
+                    self.expect(&TokenKind::Eq, "add_set_eq")?;
+                    let val = self.parse_expr(depth + 1)?;
+                    self.expect(&TokenKind::Semi, "add_set_semicolon")?;
+                    items.push(BlockItem::SetMut {
+                        target,
+                        field,
+                        index,
+                        val,
+                    });
+                }
                 TokenKind::Ident(kw) if kw == "return" => {
                     self.next(); // consume 'return'
                     let val = self.parse_expr(depth + 1)?;
@@ -1098,8 +1427,14 @@ impl Parser {
                     } else if matches!(self.peek_kind(), TokenKind::RBrace) {
                         tail = Some(expr);
                         break;
-                    } else if matches!(expr, Expr::If { .. }) {
-                        // Allow brace-delimited `if` statements without mandatory trailing `;`.
+                    } else if matches!(
+                        expr,
+                        Expr::If { .. }
+                            | Expr::Match { .. }
+                            | Expr::ForRange { .. }
+                            | Expr::While { .. }
+                    ) {
+                        // Allow brace-delimited control-flow statements without mandatory trailing `;`.
                         items.push(BlockItem::Stmt(expr));
                     } else {
                         return Err(self.err(
@@ -1112,7 +1447,7 @@ impl Parser {
             }
         }
 
-        // Fold items right-to-left into nested Let / Seq / tail without stack growth on flat blocks.
+        // Fold items right-to-left into nested Let / SetMut / Seq / tail without stack growth on flat blocks.
         let mut acc: Option<Expr> = tail;
         let mut pending_stmts: Vec<Expr> = Vec::new();
 
@@ -1136,6 +1471,21 @@ impl Parser {
                         body: Box::new(body),
                     });
                 }
+                BlockItem::SetMut {
+                    target,
+                    field,
+                    index,
+                    val,
+                } => {
+                    let body = flush_block(&mut pending_stmts, acc.take());
+                    acc = Some(Expr::SetMut {
+                        target,
+                        field,
+                        index,
+                        val: Box::new(val),
+                        body: Box::new(body),
+                    });
+                }
             }
         }
 
@@ -1143,18 +1493,30 @@ impl Parser {
     }
 
     fn parse_expr(&mut self, depth: usize) -> Result<Expr, AionDiagnostic> {
+        self.parse_expr_inner(depth, true)
+    }
+
+    fn parse_expr_no_struct(&mut self, depth: usize) -> Result<Expr, AionDiagnostic> {
+        self.parse_expr_inner(depth, false)
+    }
+
+    fn parse_expr_inner(
+        &mut self,
+        depth: usize,
+        allow_struct_lit: bool,
+    ) -> Result<Expr, AionDiagnostic> {
         self.check_depth(depth)?;
         let tok = self.peek().clone();
-        match tok.kind {
+        let mut expr = match tok.kind {
             TokenKind::ByteLit(bytes) => {
                 self.next();
-                Ok(Expr::ByteLit(bytes))
+                Expr::ByteLit(bytes)
             }
             TokenKind::LBrace => {
                 self.next();
                 let expr = self.parse_block_contents(depth + 1)?;
                 self.expect(&TokenKind::RBrace, "add_rbrace")?;
-                Ok(expr)
+                expr
             }
             TokenKind::LParen => {
                 let mut paren_depth = depth;
@@ -1165,31 +1527,59 @@ impl Parser {
                     self.next();
                     rparen_count += 1;
                 }
-                let expr = self.parse_expr(paren_depth)?;
+                let inner = self.parse_expr_inner(paren_depth, true)?;
                 for _ in 0..rparen_count {
                     self.expect(&TokenKind::RParen, "add_rparen")?;
                 }
-                Ok(expr)
+                inner
+            }
+            TokenKind::At => {
+                self.parse_while(depth)?
             }
             TokenKind::Ident(ident) => {
                 if ident == "unit" {
                     self.next();
-                    return Ok(Expr::Unit);
-                }
-                if ident == "true" {
+                    Expr::Unit
+                } else if ident == "true" {
                     self.next();
-                    return Ok(Expr::Lit(ScalarLit::Bool(true)));
-                }
-                if ident == "false" {
+                    Expr::Lit(ScalarLit::Bool(true))
+                } else if ident == "false" {
                     self.next();
-                    return Ok(Expr::Lit(ScalarLit::Bool(false)));
-                }
-                if ident == "return" {
+                    Expr::Lit(ScalarLit::Bool(false))
+                } else if ident == "break" {
+                    self.next();
+                    Expr::Break
+                } else if ident == "continue" {
+                    self.next();
+                    Expr::Continue
+                } else if ident == "assert" && matches!(self.peek_ahead_kind(1), TokenKind::LParen) {
+                    self.next(); // consume 'assert'
+                    self.next(); // consume '('
+                    let cond = self.parse_expr(depth + 1)?;
+                    self.expect(&TokenKind::RParen, "add_assert_rparen")?;
+                    Expr::Assert(Box::new(cond))
+                } else if ident == "unreachable"
+                    && matches!(self.peek_ahead_kind(1), TokenKind::LParen)
+                {
+                    self.next(); // consume 'unreachable'
+                    self.next(); // consume '('
+                    self.expect(&TokenKind::RParen, "add_unreachable_rparen")?;
+                    Expr::Unreachable
+                } else if ident == "return" {
                     self.next();
                     let val = self.parse_expr(depth + 1)?;
                     return Ok(Expr::Return(Box::new(val)));
-                }
-                if ident == "if" {
+                } else if ident == "while" {
+                    return Err(self.err(
+                        "MISSING_MAX_ITERS",
+                        "while loop requires @max_iters(1..=65536) and @decreases(...)",
+                        "add_max_iters_attr",
+                    ));
+                } else if ident == "for" {
+                    self.parse_for(depth)?
+                } else if ident == "match" {
+                    self.parse_match(depth)?
+                } else if ident == "if" {
                     self.next();
                     self.expect(&TokenKind::LParen, "add_if_lparen")?;
                     let cond = self.parse_expr(depth + 1)?;
@@ -1207,13 +1597,12 @@ impl Parser {
                         } else {
                             None
                         };
-                    return Ok(Expr::If {
+                    Expr::If {
                         cond: Box::new(cond),
                         then_branch: Box::new(then_branch),
                         else_branch,
-                    });
-                }
-                if ident == "slice" && matches!(self.peek_ahead_kind(1), TokenKind::LParen) {
+                    }
+                } else if ident == "slice" && matches!(self.peek_ahead_kind(1), TokenKind::LParen) {
                     self.next(); // consume 'slice'
                     self.next(); // consume '('
                     let base = self.parse_expr(depth + 1)?;
@@ -1239,15 +1628,15 @@ impl Parser {
                     } else {
                         None
                     };
-                    return Ok(Expr::SliceView {
+                    Expr::SliceView {
                         base: Box::new(base),
                         offset: Box::new(offset),
                         len: Box::new(len),
                         is_mut,
                         elem_type,
-                    });
-                }
-                if ident == "alu" && matches!(self.peek_ahead_kind(1), TokenKind::ColonColon) {
+                    }
+                } else if ident == "alu" && matches!(self.peek_ahead_kind(1), TokenKind::ColonColon)
+                {
                     self.next(); // consume 'alu'
                     self.next(); // consume '::'
                     let op = self.expect_ident()?;
@@ -1314,15 +1703,14 @@ impl Parser {
                         }
                         self.expect(&TokenKind::RBracket, "add_alu_rbracket")?;
                     }
-                    return Ok(Expr::ScalarAlu {
+                    Expr::ScalarAlu {
                         op,
                         ty,
                         args,
                         overflow,
                         rounding,
-                    });
-                }
-                if ident == "Array" && matches!(self.peek_ahead_kind(1), TokenKind::Lt) {
+                    }
+                } else if ident == "Array" && matches!(self.peek_ahead_kind(1), TokenKind::Lt) {
                     self.next(); // consume 'Array'
                     self.expect(&TokenKind::Lt, "add_array_lt")?;
                     let elem = self.parse_type(depth + 1)?;
@@ -1356,20 +1744,59 @@ impl Parser {
                             "match_array_length",
                         ));
                     }
-                    return Ok(Expr::ArrayLit { elem, len, elems });
-                }
-
-                // Typed scalar literal constructors like u8(72), u32(14), i32(-1), f32(0.0).
-                if is_scalar_ctor(&ident) && matches!(self.peek_ahead_kind(1), TokenKind::LParen) {
+                    Expr::ArrayLit { elem, len, elems }
+                } else if is_scalar_ctor(&ident)
+                    && matches!(self.peek_ahead_kind(1), TokenKind::LParen)
+                {
+                    // Typed scalar literal constructors like u8(72), u32(14), i32(-1), f32(0.0).
                     self.next(); // consume type name
                     self.next(); // consume '('
                     let lit = self.parse_scalar_lit(&ident)?;
                     self.expect(&TokenKind::RParen, "add_scalar_rparen")?;
-                    return Ok(Expr::Lit(lit));
-                }
-
-                // Function / extern call: callee(args...)[:ret_type]
-                if matches!(self.peek_ahead_kind(1), TokenKind::LParen) {
+                    Expr::Lit(lit)
+                } else if matches!(self.peek_ahead_kind(1), TokenKind::ColonColon) {
+                    // Enum literal: EnumId::Variant[(payload)]
+                    self.next(); // consume enum_id
+                    self.next(); // consume '::'
+                    let variant = self.expect_ident()?;
+                    let payload = if matches!(self.peek_kind(), TokenKind::LParen) {
+                        self.next();
+                        let inner = self.parse_expr(depth + 1)?;
+                        self.expect(&TokenKind::RParen, "add_enum_payload_rparen")?;
+                        Some(Box::new(inner))
+                    } else {
+                        None
+                    };
+                    Expr::EnumLit {
+                        enum_id: ident,
+                        variant,
+                        payload,
+                    }
+                } else if allow_struct_lit
+                    && matches!(self.peek_ahead_kind(1), TokenKind::LBrace)
+                {
+                    // Struct literal: StructId{field:expr,...}
+                    self.next(); // consume struct_id
+                    self.next(); // consume '{'
+                    let mut fields = Vec::new();
+                    while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
+                        let fname = self.expect_ident()?;
+                        self.expect(&TokenKind::Colon, "add_struct_field_colon")?;
+                        let fval = self.parse_expr(depth + 1)?;
+                        fields.push((fname, fval));
+                        if matches!(self.peek_kind(), TokenKind::Comma) {
+                            self.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    self.expect(&TokenKind::RBrace, "add_struct_lit_rbrace")?;
+                    Expr::StructLit {
+                        struct_id: ident,
+                        fields,
+                    }
+                } else if matches!(self.peek_ahead_kind(1), TokenKind::LParen) {
+                    // Function / extern call: callee(args...)[:ret_type]
                     self.next(); // consume callee ident
                     let args = self.parse_arg_list(depth + 1)?;
                     let ret_type = if matches!(self.peek_kind(), TokenKind::Colon) {
@@ -1378,24 +1805,295 @@ impl Parser {
                     } else {
                         None
                     };
-                    return Ok(Expr::Call {
+                    Expr::Call {
                         callee: ident,
                         args,
                         ret_type,
-                    });
+                    }
+                } else {
+                    // Variable reference or dotted field chain (e.g., p.x, s.len, a.b.c).
+                    self.next();
+                    let mut parts = ident.split('.');
+                    let first = parts.next().unwrap_or(&ident).to_string();
+                    let mut acc = Expr::Ref(first);
+                    for part in parts {
+                        acc = Expr::Field {
+                            base: Box::new(acc),
+                            name: part.to_string(),
+                        };
+                    }
+                    acc
                 }
-
-                // Variable reference
-                self.next();
-                Ok(Expr::Ref(ident))
             }
-            other => Err(diag(
-                "UNEXPECTED_EXPR",
-                &self.cur_node_id,
-                serde_json::json!({"offset": tok.pos, "got": format!("{other:?}")}),
-                "fix_expression",
-            )),
+            other => {
+                return Err(diag(
+                    "UNEXPECTED_EXPR",
+                    &self.cur_node_id,
+                    serde_json::json!({"offset": tok.pos, "got": format!("{other:?}")}),
+                    "fix_expression",
+                ));
+            }
+        };
+
+        // Postfix field access (.ident) and typed slice/array indexing ([idx]:T).
+        loop {
+            match self.peek_kind() {
+                TokenKind::Dot => {
+                    self.next();
+                    let name = self.expect_ident()?;
+                    expr = Expr::Field {
+                        base: Box::new(expr),
+                        name,
+                    };
+                }
+                TokenKind::LBracket => {
+                    self.next();
+                    let index = self.parse_expr(depth + 1)?;
+                    self.expect(&TokenKind::RBracket, "add_index_rbracket")?;
+                    self.expect(&TokenKind::Colon, "add_index_elem_type_colon")?;
+                    let elem_type = self.parse_type(depth + 1)?;
+                    expr = Expr::IndexGet {
+                        base: Box::new(expr),
+                        index: Box::new(index),
+                        elem_type,
+                    };
+                }
+                _ => break,
+            }
         }
+
+        Ok(expr)
+    }
+
+    fn parse_for(&mut self, depth: usize) -> Result<Expr, AionDiagnostic> {
+        self.next(); // consume 'for'
+        let var = self.expect_ident()?;
+        self.expect(&TokenKind::Colon, "add_for_var_colon")?;
+        let ty = self.parse_type(depth + 1)?;
+        let kw_in = self.expect_ident()?;
+        if kw_in != "in" {
+            return Err(self.err("EXPECTED_IN", "expected 'in' in for loop", "add_in_kw"));
+        }
+        let start = self.parse_expr_no_struct(depth + 1)?;
+        self.expect(&TokenKind::DotDot, "add_for_dotdot")?;
+        let end = self.parse_expr_no_struct(depth + 1)?;
+        let step = if matches!(self.peek_kind(), TokenKind::Ident(k) if k == "step") {
+            self.next();
+            let st = self.parse_expr_no_struct(depth + 1)?;
+            if contains_overflow_wrap(&st) {
+                return Err(self.err(
+                    "FOR_STEP_OVERFLOW_WRAP",
+                    "for-loop step forbids overflow=wrap",
+                    "use_overflow_trap",
+                ));
+            }
+            Some(Box::new(st))
+        } else {
+            None
+        };
+        let mut unroll = None;
+        let mut invariant = None;
+        let mut decreases = None;
+        while matches!(self.peek_kind(), TokenKind::At) {
+            self.next();
+            let attr = self.expect_ident()?;
+            self.expect(&TokenKind::LParen, "add_for_attr_lparen")?;
+            match attr.as_str() {
+                "unroll" => {
+                    if unroll.is_some() {
+                        return Err(self.err("DUPLICATE_ATTR", "duplicate @unroll", "remove_duplicate_attr"));
+                    }
+                    let u = self.expect_u32()?;
+                    if u == 0 || u > MAX_UNROLL_CAP {
+                        return Err(self.err(
+                            "MAX_UNROLL_CAP_EXCEEDED",
+                            &format!("@unroll({u}) must be in 1..={MAX_UNROLL_CAP}"),
+                            "clamp_unroll_factor",
+                        ));
+                    }
+                    unroll = Some(u);
+                }
+                "invariant" => {
+                    if invariant.is_some() {
+                        return Err(self.err("DUPLICATE_ATTR", "duplicate @invariant", "remove_duplicate_attr"));
+                    }
+                    invariant = Some(Box::new(self.parse_expr(depth + 1)?));
+                }
+                "decreases" => {
+                    if decreases.is_some() {
+                        return Err(self.err("DUPLICATE_ATTR", "duplicate @decreases", "remove_duplicate_attr"));
+                    }
+                    decreases = Some(Box::new(self.parse_expr(depth + 1)?));
+                }
+                other => {
+                    return Err(self.err(
+                        "UNKNOWN_FOR_ATTR",
+                        &format!("unknown for-loop attribute '@{other}'"),
+                        "remove_unknown_attr",
+                    ));
+                }
+            }
+            self.expect(&TokenKind::RParen, "add_for_attr_rparen")?;
+        }
+        self.expect(&TokenKind::LBrace, "add_for_lbrace")?;
+        let body = self.parse_block_contents(depth + 1)?;
+        self.expect(&TokenKind::RBrace, "add_for_rbrace")?;
+        Ok(Expr::ForRange {
+            var,
+            ty,
+            start: Box::new(start),
+            end: Box::new(end),
+            step,
+            unroll,
+            invariant,
+            decreases,
+            body: Box::new(body),
+        })
+    }
+
+    fn parse_while(&mut self, depth: usize) -> Result<Expr, AionDiagnostic> {
+        let mut max_iters = None;
+        let mut invariant = None;
+        let mut decreases = None;
+        while matches!(self.peek_kind(), TokenKind::At) {
+            self.next();
+            let attr = self.expect_ident()?;
+            self.expect(&TokenKind::LParen, "add_while_attr_lparen")?;
+            match attr.as_str() {
+                "max_iters" => {
+                    if max_iters.is_some() {
+                        return Err(self.err("DUPLICATE_ATTR", "duplicate @max_iters", "remove_duplicate_attr"));
+                    }
+                    let n = self.expect_u32()?;
+                    if n == 0 || n > MAX_ITERS_CAP {
+                        return Err(self.err(
+                            "MAX_ITERS_CAP_EXCEEDED",
+                            &format!("@max_iters({n}) must be in 1..={MAX_ITERS_CAP}"),
+                            "clamp_max_iters",
+                        ));
+                    }
+                    max_iters = Some(n);
+                }
+                "invariant" => {
+                    if invariant.is_some() {
+                        return Err(self.err("DUPLICATE_ATTR", "duplicate @invariant", "remove_duplicate_attr"));
+                    }
+                    invariant = Some(Box::new(self.parse_expr(depth + 1)?));
+                }
+                "decreases" => {
+                    if decreases.is_some() {
+                        return Err(self.err("DUPLICATE_ATTR", "duplicate @decreases", "remove_duplicate_attr"));
+                    }
+                    decreases = Some(Box::new(self.parse_expr(depth + 1)?));
+                }
+                other => {
+                    return Err(self.err(
+                        "UNKNOWN_WHILE_ATTR",
+                        &format!("unknown while-loop attribute '@{other}'"),
+                        "remove_unknown_attr",
+                    ));
+                }
+            }
+            self.expect(&TokenKind::RParen, "add_while_attr_rparen")?;
+        }
+        let kw = self.expect_ident()?;
+        if kw != "while" {
+            return Err(self.err(
+                "EXPECTED_WHILE",
+                "expected 'while' after loop attributes",
+                "add_while_kw",
+            ));
+        }
+        let max_iters = max_iters.ok_or_else(|| {
+            self.err(
+                "MISSING_MAX_ITERS",
+                "while loop requires @max_iters(1..=65536)",
+                "add_max_iters_attr",
+            )
+        })?;
+        let decreases = decreases.ok_or_else(|| {
+            self.err(
+                "MISSING_DECREASES",
+                "while loop requires @decreases(expr)",
+                "add_decreases_attr",
+            )
+        })?;
+        self.expect(&TokenKind::LParen, "add_while_lparen")?;
+        let cond = self.parse_expr(depth + 1)?;
+        self.expect(&TokenKind::RParen, "add_while_rparen")?;
+        self.expect(&TokenKind::LBrace, "add_while_lbrace")?;
+        let body = self.parse_block_contents(depth + 1)?;
+        self.expect(&TokenKind::RBrace, "add_while_rbrace")?;
+        Ok(Expr::While {
+            max_iters,
+            invariant,
+            decreases: Box::new(decreases),
+            cond: Box::new(cond),
+            body: Box::new(body),
+        })
+    }
+
+    fn parse_match(&mut self, depth: usize) -> Result<Expr, AionDiagnostic> {
+        self.next(); // consume 'match'
+        self.expect(&TokenKind::LParen, "add_match_lparen")?;
+        let scrutinee = self.parse_expr(depth + 1)?;
+        self.expect(&TokenKind::RParen, "add_match_rparen")?;
+        self.expect(&TokenKind::LBrace, "add_match_lbrace")?;
+        let mut arms = Vec::new();
+        while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
+            let pat = self.parse_pattern(depth + 1)?;
+            self.expect(&TokenKind::FatArrow, "add_match_fat_arrow")?;
+            let body = self.parse_expr(depth + 1)?;
+            arms.push(MatchArm { pat, body });
+            if matches!(self.peek_kind(), TokenKind::Comma) {
+                self.next();
+            } else {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RBrace, "add_match_rbrace")?;
+        Ok(Expr::Match {
+            scrutinee: Box::new(scrutinee),
+            arms,
+        })
+    }
+
+    fn parse_pattern(&mut self, depth: usize) -> Result<Pattern, AionDiagnostic> {
+        self.check_depth(depth)?;
+        let ident = self.expect_ident()?;
+        if ident == "_" {
+            return Ok(Pattern::Wild);
+        }
+        if ident == "true" {
+            return Ok(Pattern::Lit(ScalarLit::Bool(true)));
+        }
+        if ident == "false" {
+            return Ok(Pattern::Lit(ScalarLit::Bool(false)));
+        }
+        if is_scalar_ctor(&ident) && matches!(self.peek_kind(), TokenKind::LParen) {
+            self.next();
+            let lit = self.parse_scalar_lit(&ident)?;
+            self.expect(&TokenKind::RParen, "add_pat_scalar_rparen")?;
+            return Ok(Pattern::Lit(lit));
+        }
+        if matches!(self.peek_kind(), TokenKind::ColonColon) {
+            self.next(); // consume '::'
+            let variant = self.expect_ident()?;
+            let payload = if matches!(self.peek_kind(), TokenKind::LParen) {
+                self.next();
+                let inner = self.parse_pattern(depth + 1)?;
+                self.expect(&TokenKind::RParen, "add_pat_payload_rparen")?;
+                Some(Box::new(inner))
+            } else {
+                None
+            };
+            return Ok(Pattern::Enum {
+                enum_id: ident,
+                variant,
+                payload,
+            });
+        }
+        Ok(Pattern::Bind(ident))
     }
 
     fn parse_arg_list(&mut self, depth: usize) -> Result<Vec<Expr>, AionDiagnostic> {
@@ -1479,12 +2177,628 @@ fn flush_block(pending_stmts_rev: &mut Vec<Expr>, tail: Option<Expr>) -> Expr {
     while let Some(s) = pending_stmts_rev.pop() {
         stmts.push(s);
     }
-    if stmts.len() == 1 && tail.is_none() && matches!(&stmts[0], Expr::Return(_)) {
+    if stmts.len() == 1
+        && tail.is_none()
+        && matches!(
+            &stmts[0],
+            Expr::Return(_) | Expr::Break | Expr::Continue | Expr::Assert(_) | Expr::Unreachable
+        )
+    {
         return stmts.pop().unwrap();
     }
     Expr::Seq {
         stmts,
         tail: tail.map(Box::new),
+    }
+}
+
+fn is_int_type(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::U8 | Type::U16 | Type::U32 | Type::U64 | Type::I8 | Type::I16 | Type::I32 | Type::I64
+    )
+}
+
+fn check_not_reserved(name: &str, node_id: &str) -> Result<(), AionDiagnostic> {
+    if name.starts_with("__") {
+        Err(diag(
+            "RESERVED_KEYWORD_BINDING",
+            node_id,
+            serde_json::json!({"name": name}),
+            "rename_binding_without_double_underscore",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn contains_overflow_wrap(expr: &Expr) -> bool {
+    match expr {
+        Expr::ScalarAlu { overflow, args, .. } => {
+            if overflow.as_deref() == Some("wrap") {
+                return true;
+            }
+            args.iter().any(contains_overflow_wrap)
+        }
+        Expr::ArrayLit { elems, .. } => elems.iter().any(contains_overflow_wrap),
+        Expr::Call { args, .. } => args.iter().any(contains_overflow_wrap),
+        Expr::SliceView {
+            base, offset, len, ..
+        } => {
+            contains_overflow_wrap(base)
+                || contains_overflow_wrap(offset)
+                || contains_overflow_wrap(len)
+        }
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            contains_overflow_wrap(cond)
+                || contains_overflow_wrap(then_branch)
+                || else_branch
+                    .as_deref()
+                    .is_some_and(contains_overflow_wrap)
+        }
+        Expr::Let { val, body, .. } => contains_overflow_wrap(val) || contains_overflow_wrap(body),
+        Expr::Return(v) | Expr::Assert(v) => contains_overflow_wrap(v),
+        Expr::Seq { stmts, tail } => {
+            stmts.iter().any(contains_overflow_wrap)
+                || tail.as_deref().is_some_and(contains_overflow_wrap)
+        }
+        Expr::StructLit { fields, .. } => fields.iter().any(|(_, v)| contains_overflow_wrap(v)),
+        Expr::Field { base, .. } => contains_overflow_wrap(base),
+        Expr::EnumLit { payload, .. } => {
+            payload.as_deref().is_some_and(contains_overflow_wrap)
+        }
+        Expr::Match { scrutinee, arms } => {
+            contains_overflow_wrap(scrutinee)
+                || arms.iter().any(|a| contains_overflow_wrap(&a.body))
+        }
+        Expr::IndexGet { base, index, .. } => {
+            contains_overflow_wrap(base) || contains_overflow_wrap(index)
+        }
+        Expr::SetMut {
+            index, val, body, ..
+        } => {
+            index.as_deref().is_some_and(contains_overflow_wrap)
+                || contains_overflow_wrap(val)
+                || contains_overflow_wrap(body)
+        }
+        Expr::ForRange {
+            start,
+            end,
+            step,
+            invariant,
+            decreases,
+            body,
+            ..
+        } => {
+            contains_overflow_wrap(start)
+                || contains_overflow_wrap(end)
+                || step.as_deref().is_some_and(contains_overflow_wrap)
+                || invariant.as_deref().is_some_and(contains_overflow_wrap)
+                || decreases.as_deref().is_some_and(contains_overflow_wrap)
+                || contains_overflow_wrap(body)
+        }
+        Expr::While {
+            invariant,
+            decreases,
+            cond,
+            body,
+            ..
+        } => {
+            invariant.as_deref().is_some_and(contains_overflow_wrap)
+                || contains_overflow_wrap(decreases)
+                || contains_overflow_wrap(cond)
+                || contains_overflow_wrap(body)
+        }
+        Expr::Unit
+        | Expr::Ref(_)
+        | Expr::Lit(_)
+        | Expr::ByteLit(_)
+        | Expr::Break
+        | Expr::Continue
+        | Expr::Unreachable => false,
+    }
+}
+
+fn validate_module(nodes: &[TopNode]) -> Result<(), AionDiagnostic> {
+    let mut enums: BTreeMap<&str, &EnumDecl> = BTreeMap::new();
+    for node in nodes {
+        if let TopNode::Enum(e) = node {
+            enums.insert(e.id.as_str(), e);
+        }
+    }
+
+    for node in nodes {
+        match node {
+            TopNode::ExternCpp(e) => {
+                for p in &e.inputs {
+                    check_not_reserved(&p.name, &e.id)?;
+                }
+                check_not_reserved(&e.output.name, &e.id)?;
+            }
+            TopNode::Struct(s) => {
+                for f in &s.fields {
+                    check_not_reserved(&f.name, &s.id)?;
+                }
+            }
+            TopNode::Enum(e) => {
+                for v in &e.variants {
+                    check_not_reserved(&v.name, &e.id)?;
+                }
+            }
+            TopNode::Fn(f) => validate_fn(f, &enums)?,
+        }
+    }
+    Ok(())
+}
+
+struct FnValidator<'a> {
+    node_id: &'a str,
+    has_mem_arg_mut: bool,
+    param_names: BTreeSet<String>,
+    slice_from_param: BTreeSet<String>,
+    scope: BTreeSet<String>,
+    enums: &'a BTreeMap<&'a str, &'a EnumDecl>,
+}
+
+fn validate_fn(f: &FnNode, enums: &BTreeMap<&str, &EnumDecl>) -> Result<(), AionDiagnostic> {
+    let mut param_names = BTreeSet::new();
+    let mut scope = BTreeSet::new();
+    for p in &f.inputs {
+        check_not_reserved(&p.name, &f.id)?;
+        if !scope.insert(p.name.clone()) {
+            return Err(diag(
+                "SHADOWED_BINDING",
+                &f.id,
+                serde_json::json!({"name": p.name}),
+                "rename_duplicate_param",
+            ));
+        }
+        param_names.insert(p.name.clone());
+    }
+    check_not_reserved(&f.output.name, &f.id)?;
+
+    let mut v = FnValidator {
+        node_id: &f.id,
+        has_mem_arg_mut: f.effects.iter().any(|e| e == "mem.arg_mut"),
+        param_names,
+        slice_from_param: BTreeSet::new(),
+        scope,
+        enums,
+    };
+
+    for req in &f.requires {
+        v.check_expr(req, false)?;
+    }
+    for ens in &f.ensures {
+        v.check_expr(ens, false)?;
+    }
+    if let Some(oracle) = &f.scalar_oracle {
+        v.check_expr(oracle, false)?;
+    }
+    v.check_expr(&f.body, false)?;
+
+    if f.output.ty != Type::Unit && !definitely_returns(&f.body) {
+        return Err(diag(
+            "UNINITIALIZED_RETURN",
+            &f.id,
+            serde_json::json!({"output": f.output.name}),
+            "add_return_on_all_paths",
+        ));
+    }
+    Ok(())
+}
+
+impl<'a> FnValidator<'a> {
+    fn check_expr(&mut self, expr: &Expr, in_loop: bool) -> Result<(), AionDiagnostic> {
+        match expr {
+            Expr::Unit | Expr::Ref(_) | Expr::Lit(_) | Expr::ByteLit(_) | Expr::Unreachable => {
+                Ok(())
+            }
+            Expr::Break => {
+                if !in_loop {
+                    Err(diag(
+                        "BREAK_OUTSIDE_LOOP",
+                        self.node_id,
+                        serde_json::json!({}),
+                        "move_break_inside_loop",
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+            Expr::Continue => {
+                if !in_loop {
+                    Err(diag(
+                        "CONTINUE_OUTSIDE_LOOP",
+                        self.node_id,
+                        serde_json::json!({}),
+                        "move_continue_inside_loop",
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+            Expr::ArrayLit { elems, .. } => {
+                for e in elems {
+                    self.check_expr(e, in_loop)?;
+                }
+                Ok(())
+            }
+            Expr::Call { args, .. } | Expr::ScalarAlu { args, .. } => {
+                for a in args {
+                    self.check_expr(a, in_loop)?;
+                }
+                Ok(())
+            }
+            Expr::SliceView {
+                base, offset, len, ..
+            } => {
+                self.check_expr(base, in_loop)?;
+                self.check_expr(offset, in_loop)?;
+                self.check_expr(len, in_loop)
+            }
+            Expr::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                self.check_expr(cond, in_loop)?;
+                self.check_expr(then_branch, in_loop)?;
+                if let Some(eb) = else_branch {
+                    self.check_expr(eb, in_loop)?;
+                }
+                Ok(())
+            }
+            Expr::Let {
+                name, val, body, ..
+            } => {
+                check_not_reserved(name, self.node_id)?;
+                self.check_expr(val, in_loop)?;
+                if self.scope.contains(name) {
+                    return Err(diag(
+                        "SHADOWED_BINDING",
+                        self.node_id,
+                        serde_json::json!({"name": name}),
+                        "rename_shadowed_binding",
+                    ));
+                }
+                let derived_slice = match val.as_ref() {
+                    Expr::SliceView { base, .. } => match base.as_ref() {
+                        Expr::Ref(b) => {
+                            self.param_names.contains(b) || self.slice_from_param.contains(b)
+                        }
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                self.scope.insert(name.clone());
+                if derived_slice {
+                    self.slice_from_param.insert(name.clone());
+                }
+                let res = self.check_expr(body, in_loop);
+                self.scope.remove(name);
+                if derived_slice {
+                    self.slice_from_param.remove(name);
+                }
+                res
+            }
+            Expr::SetMut {
+                target,
+                index,
+                val,
+                body,
+                ..
+            } => {
+                if !self.has_mem_arg_mut
+                    && (self.param_names.contains(target) || self.slice_from_param.contains(target))
+                {
+                    return Err(diag(
+                        "MEM_ARG_MUT_MISSING",
+                        self.node_id,
+                        serde_json::json!({"target": target}),
+                        "add_effects(mem.arg_mut)",
+                    ));
+                }
+                if let Some(idx) = index {
+                    self.check_expr(idx, in_loop)?;
+                }
+                self.check_expr(val, in_loop)?;
+                self.check_expr(body, in_loop)
+            }
+            Expr::Return(v) | Expr::Assert(v) => self.check_expr(v, in_loop),
+            Expr::Seq { stmts, tail } => {
+                for s in stmts {
+                    self.check_expr(s, in_loop)?;
+                }
+                if let Some(t) = tail {
+                    self.check_expr(t, in_loop)?;
+                }
+                Ok(())
+            }
+            Expr::StructLit { fields, .. } => {
+                for (_, v) in fields {
+                    self.check_expr(v, in_loop)?;
+                }
+                Ok(())
+            }
+            Expr::Field { base, .. } => self.check_expr(base, in_loop),
+            Expr::EnumLit { payload, .. } => {
+                if let Some(p) = payload {
+                    self.check_expr(p, in_loop)?;
+                }
+                Ok(())
+            }
+            Expr::IndexGet { base, index, .. } => {
+                self.check_expr(base, in_loop)?;
+                self.check_expr(index, in_loop)
+            }
+            Expr::ForRange {
+                var,
+                start,
+                end,
+                step,
+                invariant,
+                decreases,
+                body,
+                ..
+            } => {
+                check_not_reserved(var, self.node_id)?;
+                self.check_expr(start, in_loop)?;
+                self.check_expr(end, in_loop)?;
+                if let Some(st) = step {
+                    if contains_overflow_wrap(st) {
+                        return Err(diag(
+                            "FOR_STEP_OVERFLOW_WRAP",
+                            self.node_id,
+                            serde_json::json!({"var": var}),
+                            "use_overflow_trap",
+                        ));
+                    }
+                    self.check_expr(st, in_loop)?;
+                }
+                if self.scope.contains(var) {
+                    return Err(diag(
+                        "SHADOWED_BINDING",
+                        self.node_id,
+                        serde_json::json!({"name": var}),
+                        "rename_loop_var",
+                    ));
+                }
+                self.scope.insert(var.clone());
+                let res = (|| {
+                    if let Some(inv) = invariant {
+                        self.check_expr(inv, in_loop)?;
+                    }
+                    if let Some(dec) = decreases {
+                        self.check_expr(dec, in_loop)?;
+                    }
+                    self.check_expr(body, true)
+                })();
+                self.scope.remove(var);
+                res
+            }
+            Expr::While {
+                invariant,
+                decreases,
+                cond,
+                body,
+                ..
+            } => {
+                if let Some(inv) = invariant {
+                    self.check_expr(inv, in_loop)?;
+                }
+                self.check_expr(decreases, in_loop)?;
+                self.check_expr(cond, in_loop)?;
+                self.check_expr(body, true)
+            }
+            Expr::Match { scrutinee, arms } => {
+                self.check_expr(scrutinee, in_loop)?;
+                self.check_match_exhaustiveness(arms)?;
+                for arm in arms {
+                    let mut bound = Vec::new();
+                    self.collect_pattern_bindings(&arm.pat, &mut bound)?;
+                    for b in &bound {
+                        self.scope.insert(b.clone());
+                    }
+                    let res = self.check_expr(&arm.body, in_loop);
+                    for b in &bound {
+                        self.scope.remove(b);
+                    }
+                    res?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn collect_pattern_bindings(
+        &self,
+        pat: &Pattern,
+        out: &mut Vec<String>,
+    ) -> Result<(), AionDiagnostic> {
+        match pat {
+            Pattern::Wild | Pattern::Lit(_) => Ok(()),
+            Pattern::Bind(name) => {
+                check_not_reserved(name, self.node_id)?;
+                if self.scope.contains(name) || out.iter().any(|existing| existing == name) {
+                    return Err(diag(
+                        "SHADOWED_BINDING",
+                        self.node_id,
+                        serde_json::json!({"name": name}),
+                        "rename_pattern_binding",
+                    ));
+                }
+                out.push(name.clone());
+                Ok(())
+            }
+            Pattern::Enum {
+                enum_id,
+                variant,
+                payload,
+            } => {
+                if let Some(enum_decl) = self.enums.get(enum_id.as_str()) {
+                    if !enum_decl.variants.iter().any(|v| v.name == *variant) {
+                        return Err(diag(
+                            "UNKNOWN_ENUM_VARIANT",
+                            self.node_id,
+                            serde_json::json!({"enum": enum_id, "variant": variant}),
+                            "use_declared_enum_variant",
+                        ));
+                    }
+                }
+                if let Some(p) = payload {
+                    self.collect_pattern_bindings(p, out)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn check_match_exhaustiveness(&self, arms: &[MatchArm]) -> Result<(), AionDiagnostic> {
+        if arms.is_empty() {
+            return Err(diag(
+                "NON_EXHAUSTIVE_MATCH",
+                self.node_id,
+                serde_json::json!({"reason": "empty_match"}),
+                "add_wildcard_arm",
+            ));
+        }
+        if arms
+            .iter()
+            .any(|a| matches!(a.pat, Pattern::Wild | Pattern::Bind(_)))
+        {
+            return Ok(());
+        }
+
+        // Check bool exhaustiveness: both true and false covered.
+        let mut saw_true = false;
+        let mut saw_false = false;
+        let all_bool = arms.iter().all(|a| match a.pat {
+            Pattern::Lit(ScalarLit::Bool(true)) => {
+                saw_true = true;
+                true
+            }
+            Pattern::Lit(ScalarLit::Bool(false)) => {
+                saw_false = true;
+                true
+            }
+            _ => false,
+        });
+        if all_bool && saw_true && saw_false {
+            return Ok(());
+        }
+
+        // Check known enum exhaustiveness.
+        let mut target_enum: Option<&str> = None;
+        let mut covered = BTreeSet::new();
+        let mut all_enum = true;
+        for arm in arms {
+            match &arm.pat {
+                Pattern::Enum {
+                    enum_id,
+                    variant,
+                    payload,
+                } => {
+                    match target_enum {
+                        None => target_enum = Some(enum_id.as_str()),
+                        Some(prev) if prev != enum_id.as_str() => {
+                            all_enum = false;
+                            break;
+                        }
+                        Some(_) => {}
+                    }
+                    let covers_variant = match payload {
+                        None => true,
+                        Some(inner) => matches!(inner.as_ref(), Pattern::Wild | Pattern::Bind(_)),
+                    };
+                    if covers_variant {
+                        covered.insert(variant.as_str());
+                    }
+                }
+                _ => {
+                    all_enum = false;
+                    break;
+                }
+            }
+        }
+        if all_enum {
+            if let Some(eid) = target_enum {
+                if let Some(enum_decl) = self.enums.get(eid) {
+                    if !enum_decl.exhaustive {
+                        return Err(diag(
+                            "NON_EXHAUSTIVE_MATCH",
+                            self.node_id,
+                            serde_json::json!({"enum": eid, "reason": "non_exhaustive_enum_requires_wild"}),
+                            "add_wildcard_arm",
+                        ));
+                    }
+                    let missing: Vec<&str> = enum_decl
+                        .variants
+                        .iter()
+                        .map(|v| v.name.as_str())
+                        .filter(|v| !covered.contains(v))
+                        .collect();
+                    if missing.is_empty() {
+                        return Ok(());
+                    }
+                    return Err(diag(
+                        "NON_EXHAUSTIVE_MATCH",
+                        self.node_id,
+                        serde_json::json!({"enum": eid, "missing": missing}),
+                        "add_missing_match_arms",
+                    ));
+                }
+            }
+        }
+
+        Err(diag(
+            "NON_EXHAUSTIVE_MATCH",
+            self.node_id,
+            serde_json::json!({"reason": "missing_wildcard_arm"}),
+            "add_wildcard_arm",
+        ))
+    }
+}
+
+fn definitely_returns(expr: &Expr) -> bool {
+    match expr {
+        Expr::Return(_) | Expr::Unreachable => true,
+        Expr::Unit | Expr::Break | Expr::Continue | Expr::Assert(_) => false,
+        Expr::ForRange { .. } | Expr::While { .. } => false,
+        Expr::Let { body, .. } | Expr::SetMut { body, .. } => definitely_returns(body),
+        Expr::Seq { stmts, tail } => {
+            if stmts.iter().any(definitely_returns) {
+                return true;
+            }
+            tail.as_deref().is_some_and(definitely_returns)
+        }
+        Expr::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            else_branch
+                .as_deref()
+                .is_some_and(|eb| definitely_returns(then_branch) && definitely_returns(eb))
+        }
+        Expr::Match { arms, .. } => {
+            !arms.is_empty() && arms.iter().all(|a| definitely_returns(&a.body))
+        }
+        Expr::Ref(_)
+        | Expr::Lit(_)
+        | Expr::ByteLit(_)
+        | Expr::ArrayLit { .. }
+        | Expr::StructLit { .. }
+        | Expr::Field { .. }
+        | Expr::EnumLit { .. }
+        | Expr::Call { .. }
+        | Expr::SliceView { .. }
+        | Expr::IndexGet { .. }
+        | Expr::ScalarAlu { .. } => true,
     }
 }
 
@@ -1618,5 +2932,7 @@ fn parse_f64_bits(tok: &Token, node_id: &str) -> Result<u64, AionDiagnostic> {
 pub fn parse_aion_module(src: &str) -> Result<Vec<TopNode>, AionDiagnostic> {
     let tokens = lex(src)?;
     let mut parser = Parser::new(tokens);
-    parser.parse_module()
+    let nodes = parser.parse_module()?;
+    validate_module(&nodes)?;
+    Ok(nodes)
 }
