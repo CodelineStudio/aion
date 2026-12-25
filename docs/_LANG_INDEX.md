@@ -38,6 +38,8 @@
 | `#30` | 30 | `docs/rfcs/RFC-012_const_tables_and_unit_newtypes.md` | rfc | major | pending |
 | `#31` | 31 | `docs/rfcs/RFC-013_control_flow_return_try_and_loop_proofs.md` | rfc | major | pending |
 | `#32` | 32 | `docs/rfcs/RFC-014_boot_gate_route_transcode_and_migrate.md` | rfc | major | pending |
+| `#33` | 33 | `docs/specs/SPEC-RING-DMA-ABI.md` | spec | minor | pending |
+| `#34` | 34 | `docs/specs/SPEC-HYBRID-REPLAY-TAPE.md` | spec | minor | pending |
 
 ## Milestone Epics
 - `T01` (#1): [Epic] v0.1.0 — Canonical Graph Core, Dual C++23/Rust Emitter & Role-Isolated MCP
