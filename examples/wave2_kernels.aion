@@ -1,0 +1,76 @@
+@epoch(1)
+@intent("Increment bounded signed i32 with overflow-free proof")
+@provenance(human,1,aion.init)
+@effects(pure)
+@requires(alu::and<bool>(alu::ge_s<bool>(x,i32(0)),alu::lt_s<bool>(x,i32(1000))))
+@ensures(alu::eq<bool>(out,alu::add<i32>(x,i32(1))[overflow=trap]))
+@fp(strict)
+fn math.safe_inc(x:i32)->out:i32{
+  alu::add<i32>(x,i32(1))[overflow=trap]
+}
+
+@epoch(1)
+@intent("Four-stage f32 FMA filter with ReLU and clamp")
+@provenance(human,1,aion.init)
+@effects(pure)
+@fp(strict)
+fn dsp.step_filter(x:f32,gain:f32,bias:f32,lo:f32,hi:f32)->out:f32{
+  let s1:f32=alu::fma<f32>(x,gain,bias)[rounding=rn];
+  let s2:f32=if(alu::flt<bool>(s1,f32(0.0))){
+    f32(0.0)
+  }else{
+    s1
+  };
+  let s3:f32=if(alu::flt<bool>(s2,lo)){
+    lo
+  }else{
+    s2
+  };
+  if(alu::fgt<bool>(s3,hi)){
+    return hi;
+  }else{
+    return s3;
+  }
+}
+
+@epoch(1)
+@intent("Wrapping u32 LCG state mix step")
+@provenance(human,1,aion.init)
+@effects(pure)
+@fp(strict)
+fn rng.next_mix(state:u32)->out:u32{
+  alu::add<u32>(alu::mul<u32>(state,u32(1664525))[overflow=wrap],u32(1013904223))[overflow=wrap]
+}
+
+@epoch(1)
+@intent("Compute f32 dot product over two input slices")
+@provenance(human,1,aion.init)
+@effects(pure)
+@fp(strict)
+fn vec.dot_f32(a:Slice<f32>,b:Slice<f32>,n:u32)->out:f32{
+  let mut acc:f32=f32(0.0);
+  for(i:u32 in u32(0)..n){
+    let ai:f32=a[i];
+    let bi:f32=b[i];
+    acc=alu::fma<f32>(ai,bi,acc)[rounding=rn];
+  }
+  return acc;
+}
+
+@epoch(1)
+@intent("Scale and upper-clamp f32 slice in place")
+@provenance(human,1,aion.init)
+@effects(mem.arg_mut)
+@fp(strict)
+fn array.clamp_scale(dst:SliceMut<f32>,n:u32,scale:f32,hi:f32)->out:u32{
+  for(i:u32 in u32(0)..n){
+    let v:f32=alu::mul<f32>(dst[i],scale)[rounding=rn];
+    let c:f32=if(alu::fgt<bool>(v,hi)){
+      hi
+    }else{
+      v
+    };
+    dst[i]=c;
+  }
+  return n;
+}

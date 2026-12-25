@@ -1,38 +1,53 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-//! `aion` CLI & MCP server entry point (`v0.1` bootstrap).
+//! `aion` CLI & MCP server entry point (`v0.2` Wave 2).
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use aion_codegen_cpu::{CodegenOptions, CodegenTier};
 use aion_ir::{
     TopNode, compute_node_hashes, encode_b2_obj, format_aion_module, parse_aion_module,
     verify_effect_lattice,
 };
+use aion_verify::{VerificationTier, VerifyConfig, verify_module};
 
 const DEFAULT_GEN_DIR: &str = "/opt/aion-build/gen";
+
+enum CliError {
+    Message(String),
+    Silent,
+}
+
+impl From<String> for CliError {
+    fn from(msg: String) -> Self {
+        Self::Message(msg)
+    }
+}
 
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
-        Err(msg) => {
+        Err(CliError::Message(msg)) => {
             eprintln!("{msg}");
             ExitCode::FAILURE
         }
+        Err(CliError::Silent) => ExitCode::FAILURE,
     }
 }
 
-fn run() -> Result<(), String> {
+fn run() -> Result<(), CliError> {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
         print_usage();
-        return Err("missing subcommand".to_owned());
+        return Err(CliError::Message("missing subcommand".to_owned()));
     };
 
     match cmd {
         "--version" | "-V" => {
-            println!("aion 0.1.0");
+            println!("aion 0.2.0");
             Ok(())
         }
         "--help" | "-h" => {
@@ -76,35 +91,129 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         "view" => {
-            let file = require_arg(&args, 1, "usage: aion view <file.aion> --lang=cpp23")?;
-            let lang = parse_lang_flag(&args[2..])?;
-            if lang != "cpp23" {
-                return Err(format!("unsupported view language: {lang} (expected cpp23)"));
-            }
+            let file = require_arg(
+                &args,
+                1,
+                "usage: aion view <file.aion> --lang=cpp23|rust [--tier=1|2]",
+            )?;
+            let (lang, tier) = parse_view_flags(&args[2..])?;
             let nodes = load_module(file)?;
-            let cpp = aion_codegen_cpu::emit_cpp23(&nodes, file)
-                .map_err(|diag| diag.to_json_capped())?;
-            print!("{cpp}");
+            let opts = CodegenOptions {
+                default_tier: tier,
+                ..CodegenOptions::default()
+            };
+            let rendered = match lang {
+                "cpp23" => aion_codegen_cpu::emit_cpp23_with_options(&nodes, file, &opts),
+                "rust" => aion_codegen_cpu::emit_rust(&nodes, file, &opts),
+                other => {
+                    return Err(CliError::Message(format!(
+                        "unsupported view language: {other} (expected cpp23 or rust)"
+                    )));
+                }
+            }
+            .map_err(|diag| diag.to_json_capped())?;
+            print!("{rendered}");
             Ok(())
         }
+        "verify" => {
+            let opts = parse_verify_args(&args[1..])?;
+            let nodes = load_module(opts.file)?;
+            let report = verify_module(&nodes, &opts.cfg);
+            if opts.json {
+                let json = serde_json::to_string_pretty(&report)
+                    .map_err(|e| format!("failed to serialize verification report: {e}"))?;
+                println!("{json}");
+            } else {
+                for r in &report.receipts {
+                    let self_tag = tier_label(r.self_tier);
+                    let ceil_tag = tier_label(r.tier_ceil);
+                    println!(
+                        "{}: self={self_tag} ceil={ceil_tag} backend={} elapsed_ms={} notes={}",
+                        r.node_id, r.backend, r.elapsed_ms, r.notes
+                    );
+                }
+                for d in &report.diagnostics {
+                    eprintln!("{}", d.to_json_capped());
+                }
+                println!(
+                    "verify: {} ({} nodes, {} diagnostics)",
+                    if report.passed { "PASS" } else { "FAIL" },
+                    report.receipts.len(),
+                    report.diagnostics.len()
+                );
+            }
+            if report.passed {
+                Ok(())
+            } else {
+                Err(CliError::Silent)
+            }
+        }
         "build" => {
-            let (file, out_exe) = parse_build_args(&args[1..])?;
-            let nodes = load_module(file)?;
+            let bopts = parse_build_args(&args[1..])?;
+            let nodes = load_module(bopts.file)?;
             verify_effect_lattice(&nodes).map_err(|diag| diag.to_json_capped())?;
-            let built = aion_codegen_cpu::build_native_executable(
+
+            let mut cg_opts = CodegenOptions {
+                opt_level: bopts.opt_level,
+                march: bopts.march,
+                default_tier: CodegenTier::Tier2FuzzSanitized,
+                node_tiers: BTreeMap::new(),
+            };
+
+            if bopts.verify {
+                let mut vcfg = VerifyConfig::default();
+                if let Some(ms) = bopts.esbmc_timeout_ms {
+                    vcfg.esbmc_timeout_ms = ms;
+                }
+                let report = verify_module(&nodes, &vcfg);
+                if !report.passed {
+                    for d in &report.diagnostics {
+                        eprintln!("{}", d.to_json_capped());
+                    }
+                    return Err(CliError::Message(format!(
+                        "verification failed ({} diagnostics); aborting build",
+                        report.diagnostics.len()
+                    )));
+                }
+                for r in &report.receipts {
+                    let cg_tier = match r.tier_ceil {
+                        VerificationTier::Tier1SmtProved => CodegenTier::Tier1SmtProved,
+                        VerificationTier::Tier2FuzzSanitized => CodegenTier::Tier2FuzzSanitized,
+                    };
+                    cg_opts.node_tiers.insert(r.node_id.clone(), cg_tier);
+                }
+            }
+
+            let built = aion_codegen_cpu::build_native_executable_with_options(
                 &nodes,
-                file,
-                &out_exe,
+                bopts.file,
+                &bopts.out_exe,
                 Path::new(DEFAULT_GEN_DIR),
+                &cg_opts,
             )?;
             println!("{}", built.display());
             Ok(())
         }
         other => {
             print_usage();
-            Err(format!("unknown subcommand: {other}"))
+            Err(CliError::Message(format!("unknown subcommand: {other}")))
         }
     }
+}
+
+struct VerifyCliArgs<'a> {
+    file: &'a str,
+    cfg: VerifyConfig,
+    json: bool,
+}
+
+struct BuildCliArgs<'a> {
+    file: &'a str,
+    out_exe: PathBuf,
+    verify: bool,
+    opt_level: String,
+    march: Option<String>,
+    esbmc_timeout_ms: Option<u64>,
 }
 
 fn require_arg<'a>(args: &'a [String], idx: usize, usage: &str) -> Result<&'a str, String> {
@@ -113,49 +222,166 @@ fn require_arg<'a>(args: &'a [String], idx: usize, usage: &str) -> Result<&'a st
         .ok_or_else(|| usage.to_owned())
 }
 
-fn parse_lang_flag(rest: &[String]) -> Result<&str, String> {
-    match rest {
-        [arg] => arg.strip_prefix("--lang=").ok_or_else(|| {
-            format!("unexpected argument '{arg}' (usage: aion view <file.aion> --lang=cpp23)")
-        }),
-        [flag, val] if flag == "--lang" => Ok(val.as_str()),
-        [] => Err("missing --lang=cpp23 (usage: aion view <file.aion> --lang=cpp23)".to_owned()),
-        _ => Err("usage: aion view <file.aion> --lang=cpp23".to_owned()),
+fn parse_view_flags(rest: &[String]) -> Result<(&str, CodegenTier), String> {
+    let usage = "usage: aion view <file.aion> --lang=cpp23|rust [--tier=1|2]";
+    let mut lang: Option<&str> = None;
+    let mut tier = CodegenTier::Tier2FuzzSanitized;
+    let mut i = 0;
+    while i < rest.len() {
+        let arg = rest[i].as_str();
+        if let Some(val) = arg.strip_prefix("--lang=") {
+            lang = Some(val);
+            i += 1;
+        } else if arg == "--lang" {
+            let val = rest.get(i + 1).ok_or_else(|| usage.to_owned())?;
+            lang = Some(val.as_str());
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--tier=") {
+            tier = parse_tier(val)?;
+            i += 1;
+        } else if arg == "--tier" {
+            let val = rest.get(i + 1).ok_or_else(|| usage.to_owned())?;
+            tier = parse_tier(val)?;
+            i += 2;
+        } else {
+            return Err(format!("unexpected argument '{arg}' ({usage})"));
+        }
+    }
+    let lang = lang.ok_or_else(|| format!("missing --lang=cpp23|rust ({usage})"))?;
+    Ok((lang, tier))
+}
+
+fn parse_tier(val: &str) -> Result<CodegenTier, String> {
+    match val {
+        "1" => Ok(CodegenTier::Tier1SmtProved),
+        "2" => Ok(CodegenTier::Tier2FuzzSanitized),
+        other => Err(format!("invalid --tier value '{other}' (expected 1 or 2)")),
     }
 }
 
-fn parse_build_args(rest: &[String]) -> Result<(&str, PathBuf), String> {
+fn parse_verify_args(rest: &[String]) -> Result<VerifyCliArgs<'_>, String> {
+    let usage = "usage: aion verify <file.aion> [--esbmc-timeout-ms=N] [--no-fuzz] [--no-esbmc] [--no-shadow] [--json]";
+    let mut file: Option<&str> = None;
+    let mut cfg = VerifyConfig::default();
+    let mut json = false;
+    let mut i = 0;
+    while i < rest.len() {
+        let arg = rest[i].as_str();
+        if let Some(val) = arg.strip_prefix("--esbmc-timeout-ms=") {
+            cfg.esbmc_timeout_ms = parse_u64_flag("--esbmc-timeout-ms", val)?;
+            i += 1;
+        } else if arg == "--esbmc-timeout-ms" {
+            let val = rest.get(i + 1).ok_or_else(|| usage.to_owned())?;
+            cfg.esbmc_timeout_ms = parse_u64_flag("--esbmc-timeout-ms", val)?;
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--fuzz-runs=") {
+            cfg.fuzz_runs = parse_u64_flag("--fuzz-runs", val)?
+                .try_into()
+                .map_err(|_| "--fuzz-runs exceeds u32::MAX".to_owned())?;
+            i += 1;
+        } else if let Some(val) = arg.strip_prefix("--cache-dir=") {
+            cfg.cache_dir = Some(PathBuf::from(val));
+            i += 1;
+        } else if arg == "--no-cache" {
+            cfg.cache_dir = None;
+            i += 1;
+        } else if arg == "--no-fuzz" {
+            cfg.run_fuzz_fallback = false;
+            i += 1;
+        } else if arg == "--no-esbmc" {
+            cfg.run_esbmc = false;
+            i += 1;
+        } else if arg == "--no-shadow" {
+            cfg.run_shadow_rustc = false;
+            i += 1;
+        } else if arg == "--json" {
+            json = true;
+            i += 1;
+        } else if arg.starts_with('-') {
+            return Err(format!("unexpected flag '{arg}' ({usage})"));
+        } else if file.is_none() {
+            file = Some(arg);
+            i += 1;
+        } else {
+            return Err(format!("unexpected positional argument '{arg}' ({usage})"));
+        }
+    }
+    let file = file.ok_or_else(|| usage.to_owned())?;
+    Ok(VerifyCliArgs { file, cfg, json })
+}
+
+fn parse_build_args(rest: &[String]) -> Result<BuildCliArgs<'_>, String> {
+    let usage = "usage: aion build <file.aion> -o <exe> [--verify] [--opt=O2|O3] [--march=<cpu>] [--esbmc-timeout-ms=N]";
     let mut file: Option<&str> = None;
     let mut out_exe: Option<PathBuf> = None;
+    let mut verify = false;
+    let mut opt_level = "O2".to_owned();
+    let mut march: Option<String> = None;
+    let mut esbmc_timeout_ms: Option<u64> = None;
     let mut i = 0;
     while i < rest.len() {
         let arg = rest[i].as_str();
         if arg == "-o" {
-            let val = rest
-                .get(i + 1)
-                .ok_or_else(|| "usage: aion build <file.aion> -o <exe>".to_owned())?;
+            let val = rest.get(i + 1).ok_or_else(|| usage.to_owned())?;
             out_exe = Some(PathBuf::from(val));
             i += 2;
         } else if let Some(val) = arg.strip_prefix("--out=") {
             out_exe = Some(PathBuf::from(val));
             i += 1;
+        } else if arg == "--verify" {
+            verify = true;
+            i += 1;
+        } else if let Some(val) = arg.strip_prefix("--opt=") {
+            if val != "O2" && val != "O3" {
+                return Err(format!("invalid --opt value '{val}' (expected O2 or O3)"));
+            }
+            opt_level = val.to_owned();
+            i += 1;
+        } else if let Some(val) = arg.strip_prefix("--march=") {
+            if val.is_empty() {
+                return Err("--march value must not be empty".to_owned());
+            }
+            march = Some(val.to_owned());
+            i += 1;
+        } else if let Some(val) = arg.strip_prefix("--esbmc-timeout-ms=") {
+            esbmc_timeout_ms = Some(parse_u64_flag("--esbmc-timeout-ms", val)?);
+            i += 1;
+        } else if arg == "--esbmc-timeout-ms" {
+            let val = rest.get(i + 1).ok_or_else(|| usage.to_owned())?;
+            esbmc_timeout_ms = Some(parse_u64_flag("--esbmc-timeout-ms", val)?);
+            i += 2;
         } else if arg.starts_with('-') {
-            return Err(format!(
-                "unexpected flag '{arg}' (usage: aion build <file.aion> -o <exe>)"
-            ));
+            return Err(format!("unexpected flag '{arg}' ({usage})"));
         } else if file.is_none() {
             file = Some(arg);
             i += 1;
         } else {
-            return Err(format!(
-                "unexpected positional argument '{arg}' (usage: aion build <file.aion> -o <exe>)"
-            ));
+            return Err(format!("unexpected positional argument '{arg}' ({usage})"));
         }
     }
 
-    let file = file.ok_or_else(|| "usage: aion build <file.aion> -o <exe>".to_owned())?;
-    let out_exe = out_exe.ok_or_else(|| "usage: aion build <file.aion> -o <exe>".to_owned())?;
-    Ok((file, out_exe))
+    let file = file.ok_or_else(|| usage.to_owned())?;
+    let out_exe = out_exe.ok_or_else(|| usage.to_owned())?;
+    Ok(BuildCliArgs {
+        file,
+        out_exe,
+        verify,
+        opt_level,
+        march,
+        esbmc_timeout_ms,
+    })
+}
+
+fn parse_u64_flag(flag: &str, val: &str) -> Result<u64, String> {
+    val.parse::<u64>()
+        .map_err(|_| format!("invalid integer for {flag}: '{val}'"))
+}
+
+fn tier_label(tier: VerificationTier) -> &'static str {
+    match tier {
+        VerificationTier::Tier1SmtProved => "tier1",
+        VerificationTier::Tier2FuzzSanitized => "tier2",
+    }
 }
 
 fn load_module(path: &str) -> Result<Vec<TopNode>, String> {
@@ -164,11 +390,12 @@ fn load_module(path: &str) -> Result<Vec<TopNode>, String> {
 }
 
 fn print_usage() {
-    eprintln!("aion 0.1.0");
+    eprintln!("aion 0.2.0");
     eprintln!("usage:");
     eprintln!("  aion fmt <file.aion>");
     eprintln!("  aion hash <file.aion>");
     eprintln!("  aion b2 <file.aion>");
-    eprintln!("  aion view <file.aion> --lang=cpp23");
-    eprintln!("  aion build <file.aion> -o <exe>");
+    eprintln!("  aion view <file.aion> --lang=cpp23|rust [--tier=1|2]");
+    eprintln!("  aion verify <file.aion> [--esbmc-timeout-ms=N] [--no-fuzz] [--no-esbmc] [--no-shadow] [--json]");
+    eprintln!("  aion build <file.aion> -o <exe> [--verify] [--opt=O2|O3] [--march=<cpu>] [--esbmc-timeout-ms=N]");
 }
