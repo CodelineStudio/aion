@@ -1,0 +1,115 @@
+# AION Benchmarks — v1.0 Preview (Waves 1–12)
+
+**Scope:** Honest empirical snapshot through Wave 12 (`HEAD` `309ccaa`, **`83/83` tests PASS**, zero warnings).
+**Sources:** `docs/ROADMAP.md`, `CHANGELOG.md`, and `tools/benchmarks/*.py` (live Wave 4–12 runs; no extrapolated figures).
+**License:** `Apache-2.0 WITH LLVM-exception` | **Status:** Pre-`v1.0.0` preview (`v0.1`, `v0.2`, and `v0.4` GPU/JIT/CPU gates green).
+
+---
+
+## 1. Hardware & Toolchain Environment
+
+| Component | Measured / Pinned Configuration |
+| :--- | :--- |
+| **Host CPU** | AMD Ryzen Threadripper 7960X (`24c/48t`, 4-CCD Zen 4, `AVX-512`, `32K L1d / 1M L2 / 32M L3` per CCD) |
+| **Host GPU** | NVIDIA GeForce RTX 5090 (`sm_120`), strictly capped via `AION_CUDA_TEST_MEM_CAP_MB=1536` (`1536 MB`) |
+| **OS / Kernel** | WSL2 Linux `6.6.x` (`6.6.87.2-microsoft-standard-WSL2 x86_64`) |
+| **CPU Compilers** | `clang++` C++23 (`23.1.8`, `-std=c++23 -Wall -Wextra -Werror`), `rustc` `2024` (`1.101.0`, `-D unsafe_code -D warnings`), `mold` linker |
+| **Verification & Profiling** | `ESBMC 8.9.0`, `ASan`/`UBSan`, `TSan`, `llvm-mca -mcpu=znver4`, `libhwloc.so.15` |
+| **GPU & Cross-ISA** | `nvcc -ccbin /usr/bin/g++-13 -arch=sm_120`, `slangc` / `spirv-val`, `qemu-aarch64` (`8.2.2`) |
+| **AI & Native Interop** | `llguidance 1.11.0`, `IREE 3.15.0`, `liblz4.so.1.9.4`, `libzstd 1.5.5` |
+
+---
+
+## 2. Empirical Results
+
+### 2.1 Microkernels, Codecs & Runtime Primitives
+
+| Workload / Primitive | Wave | Measured Result | Notes |
+| :--- | :--- | :--- | :--- |
+| `vec.dot_f32_avx512` (`AVX-512` dot) | 4 | **`180.0 ns`** vs C++23 **`194.4 ns`** | Proved loop-index `AVX-512` codegen |
+| `crc32c_codec.aion` (framed CRC32C) | 5 | **`1M`** diff fuzz runs, **`4/4`** receipts | `ASan`/`UBSan` slice harness |
+| `lz4_decode.aion` v2 — `repetitive_log` (`64 KiB`) | 9 | **`4,005.5 MB/s`** | `memcpy` `vload`/`vstore`, 8B/4B fast paths, `src_len==0` → `-1` |
+| `lz4_decode.aion` v2 — `json_text` (`64 KiB`) | 9 | **`2,480.5 MB/s`** | Realistic JSON payload class |
+| `lz4_decode.aion` v2 — `mixed_telemetry` (`64 KiB`) | 9 | **`2,511.1 MB/s`** | Realistic mixed telemetry payload class |
+| `lz4_decode.aion` v2 — `incompressible` (`64 KiB`) | 9 | **`18,193.2 MB/s`** | Bulk copy passthrough (not general decompression) |
+| `lz4_decode.aion` v2 — `big_clen=338` block | 9 | **`12,622.7 MB/s`** (**`93.1%`** of `liblz4`) | Wave 7 16B SIMD baseline: `12,639.9 MB/s` (`92.7%`) |
+| `lz4_decode.aion` — `ASan`/`UBSan` fuzz | 9 | **`7,808.8 MB/s`** (**`10.1×`** speedup) | `1M` valid + `100k` garbage diff fuzz vs `liblz4` |
+| `lz4_decode.aion` — `llvm-mca` (`znver4`) | 9 | **`IPC 2.18`** | Real 614-line emitted LZ4 function body |
+| Boot silicon probe (`aion probe`) | 4 / 8 | **`109 µs`** | `libhwloc.so.15` + sysfs (`24c / 4 CCDs / 32K / 1M / 32M`) |
+| Multi-ISA `isa-dylibs` (`avx512`/`avx2`/`scalar`) | 5 | **`55–67 ms`** link | Linked via `mold` |
+
+### 2.2 Verification, Security & Milestone Exit Gates
+
+| Gate / Check | Milestone | Wave | Measured Result | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| AST syntax, `fmt` & `B2-obj` bijection | `v0.1` (`T01`) | 12 | **`10,000 / 10,000`** pass | `fmt` idempotence + `validate-b2` + `decode-b2` |
+| Dual-compiler C++23 vs Rust `2024` eval | `v0.1` (`T01`) | 12 | **`7,680 / 7,680`** bit-exact (`0` mismatches) | `120` funcs × `64` vectors, `11.87 s`, strict `-D unsafe_code -D warnings` |
+| Seeded negative bug audit (8 categories) | `v0.2` (`T02`) | 12 | **`223 / 223`** (**`100.0%`**) caught | Incl. live `ESBMC 8.9.0` overflow catches |
+| Diagnostic format & size cap | `v0.2` (`T02`) | 12 | **`223`** JSON, **`0`** plain-text, **`max 248 B`** | Satisfies `<= 250 B` cap |
+| Atomic 8B Flight Recorder | `v0.4` (`T04`) | 7 | **`TSan` PASS** | `seq_cst` fence on `begin_idx`, safe Rust wrapper |
+| Copy-and-Patch RW→RX stencil baker | `v0.4` (`T04`) | 10 | **`6 / 6`** x86-64 thresholds | `mmap`/`mprotect` RW→RX (**zero RWX**) |
+| Cross-ISA ARM64 parity (`qemu-aarch64`) | `v0.4` (`T04`) | 9 | **`0-ULP`** bit-exact | Enforced `-ffp-contract=off` |
+| `mix.rs` loader hardening | `v0.1` (`T01`) | 5 / 8 | **PASS** | `O_NOFOLLOW`, `deny_unknown_fields`, traversal/symlink rejection |
+| `AoSoA8↔AoSoA16` live hot-swap | `v0.5` (`T05`) | 10 | **PASS** (zero-`unsafe` Rust) | `AoSoAState` migration + `EpochSwapController` |
+| Full workspace test suite | Waves 1–12 | 12 | **`83 / 83`** PASS | Zero compiler warnings |
+
+*Seeded bug categories (`seeded_bug_audit.py`):* `whitespace_bom_crlf`, `duplicate_and_naming`, `ast_depth_and_limits`, `effect_lattice_escapes`, `b2_schema_and_contract_tamper`, `mix_manifest_security`, `loop_safety_caps`, `live_esbmc_overflow`.
+
+### 2.3 AI Ergonomics, GPU, Native Interop & Neuro-Symbolic
+
+| Area | Wave | Measured Result | Notes |
+| :--- | :--- | :--- | :--- |
+| `aion schema --llg` generation | 7 | **`1.298 ms`** | Native `anyOf` JSON Schema for `llguidance 1.11.0` |
+| `llguidance 1.11.0` live `LLMatcher` | 8 | **`2.442 µs/token`** (`p99 13.841 µs`) | Byte-level `256+EOS` vocab (see Caveats) |
+| Compactness: `C1t_cc` vs `B2-obj` | 8 | `C1t_cc` **`2.43×` smaller** | `wave3_simd_gpu.aion` `fmt_clean` (`4/4`) |
+| `Slang` / `SPIR-V` (`slangc` → `spirv-val`) | 11 | **`1,568 B`** valid SPIR-V | `examples/wave3_simd_gpu.aion`, static validation |
+| RTX 5090 `cuda-sm120` execution | 11 | **`dot_abs_err: 0.0`**, **`clamp_max_err: 0.0`** | Enforced `AION_CUDA_TEST_MEM_CAP_MB=1536` |
+| `libzstd 1.5.5` C header import | 10 | **`19 / 66`** symbols | Incl. `ZSTD_compress`, `ZSTD_decompress` (Wave 9: `12/66` + round-trip) |
+| `IREE 3.15.0` mini-model smoke | 9 | **`257.2 ms`** compile, **`27.7 µs`** exec, **`max_abs_err 0.0`** | Tiny `tensor<4xf32>` `2*x + 1` on `llvm-cpu` (see Caveats) |
+
+---
+
+## 3. Reproduction Commands
+
+Set `AION_BIN=/opt/aion-build/cargo/release/aion` (or `debug/aion`, matching script defaults) and run from repo root:
+
+```bash
+# v0.1 Exit Gate: 10,000 ASTs + 7,680 dual-compiler C++23/Rust 2024 evaluations
+python3 tools/benchmarks/dual_compiler_proptest.py --aion-bin "$AION_BIN"
+
+# v0.2 Exit Gate: 223 seeded negative bugs (incl. live ESBMC 8.9.0) + JSON diagnostic size cap
+python3 tools/benchmarks/seeded_bug_audit.py --aion-bin "$AION_BIN"
+
+# v0.4 Live GPU Matrix: Slang/SPIR-V (spirv-val) + RTX 5090 cuda-sm120 (1536 MB cap)
+AION_CUDA_TEST_MEM_CAP_MB=1536 python3 tools/benchmarks/gpu_matrix_check.py --aion-bin "$AION_BIN" --mem-cap-mb 1536
+
+# LZ4 4-class 64 KiB corpus throughput & bit-exact parity vs liblz4
+python3 tools/benchmarks/lz4_corpus_bench.py --aion-bin "$AION_BIN" --strict-empty-parity
+
+# Silicon Matrix: llvm-mca (-mcpu=znver4) & ARM64 QEMU 0-ULP parity
+python3 tools/benchmarks/silicon_matrix_check.py --aion-bin "$AION_BIN"
+
+# Live llguidance 1.11.0 B2-obj schema compilation & token latency
+python3 tools/benchmarks/llguidance_b2_bench.py --aion-bin "$AION_BIN"
+
+# libzstd 1.5.5 header import check & live C17 round-trip
+python3 tools/benchmarks/zstd_import_check.py --aion-bin "$AION_BIN" --header /usr/include/zstd.h --lib zstd --semver '^1.5.5'
+
+# IREE 3.15.0 mini-model compile & execute smoke test (tensor<4xf32>)
+python3 tools/benchmarks/iree_minimodel_check.py --target-backend llvm-cpu --driver local-task --cpu-target host
+```
+
+---
+
+## 4. Honest Gaps & Caveats
+
+- **Realistic LZ4 throughput is NOT `93%` of `liblz4`:** On realistic `64 KiB` JSON/log payloads, AION `lz4_decode.aion` v2 reaches **`27.5–29.1%`** of hand-tuned C `liblz4` (`2,480.5 MB/s` `json_text`, `4,005.5 MB/s` `repetitive_log`). The headline **`93.1%`** (`12,622.7 MB/s`) comes solely from the highly compressible synthetic `big_clen=338` block, and **`18,193.2 MB/s`** is incompressible copy passthrough.
+- **`llguidance` benchmark used a byte-level vocab, not `128k` BPE:** `llguidance_b2_bench.py` measured **`2.442 µs/token`** (`p99 13.841 µs`) with a minimal `256+EOS` byte tokenizer (`_ByteLevelGTok`). Real `128k` BPE vocabularies incur larger bitmask/pre-tokenizer costs (see Phase-A `docs/research/01_token_density_and_llguidance.md`).
+- **`IREE 3.15.0` tested a tiny synthetic kernel:** `iree_minimodel_check.py` ran a 2-op `tensor<4xf32>` linear scale (`2*x + 1`) on `llvm-cpu`/`local-task` — **not** a production neural network, quantized model, or GPU/Vulkan HAL target.
+- **GPU checks are partial under WSL2:** `Slang`/`SPIR-V` (`1,568 B`) is validated statically via `spirv-val` (no native Vulkan hardware throughput claim). RTX 5090 `cuda-sm120` validates numerical equivalence under `AION_CUDA_TEST_MEM_CAP_MB=1536`, not peak multi-GB bandwidth.
+- **C header import coverage is incremental:** `libzstd 1.5.5` imports **`19/66`** declarations (`ZSTD_compress`/`ZSTD_decompress` included, up from `12/66` in Wave 9); full API coverage remains open.
+- **Remaining gates for `v1.0.0`:**
+  - `v0.3.0`: boot `PROT_READ` vtables, multi-version DLL isolation, FFI guard pages.
+  - `v0.4.0`: `:storage-layout` SIMD transcoders.
+  - `v0.5.0`: Epoch 1 corpus compiling cleanly on Epoch 2 via `AutoUpgrade` / `egglog`.
+  - `v1.0.0`: `AionAbiV1` freeze, **72h adversarial fuzz audit**, and **head-to-head benchmarks against Blood and Rattle** (plus full C++23/Rust comparison suites).
