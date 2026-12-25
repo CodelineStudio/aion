@@ -146,6 +146,78 @@ pub fn silicon_probe_c_source() -> &'static str {
     include_str!("../c/aion_silicon_probe.c")
 }
 
+/// Embedded C17 header for the 64-byte aligned epoch bump arena.
+pub fn epoch_arena_h_source() -> &'static str {
+    include_str!("../c/aion_epoch_arena.h")
+}
+
+/// Embedded C17 source for the 64-byte aligned epoch bump arena.
+pub fn epoch_arena_c_source() -> &'static str {
+    include_str!("../c/aion_epoch_arena.c")
+}
+
+/// Safe 64-byte aligned bump allocator backed by `Vec<u8>` with O(1) bulk reset.
+#[derive(Debug, Clone)]
+pub struct EpochArena {
+    buf: Vec<u8>,
+    offset: usize,
+}
+
+impl EpochArena {
+    /// Create a new epoch arena with the given byte `capacity`.
+    pub fn new(capacity: usize) -> Result<Self, String> {
+        let mut buf = Vec::new();
+        if capacity > 0 {
+            buf.try_reserve_exact(capacity)
+                .map_err(|e| format!("epoch arena allocation failed: {e}"))?;
+            buf.resize(capacity, 0u8);
+        }
+        Ok(Self { buf, offset: 0 })
+    }
+
+    /// Reserve `size` bytes aligned to `align` (non-zero power of two) and return the offset.
+    pub fn alloc_slice_offset(&mut self, size: usize, align: usize) -> Result<usize, String> {
+        if !align.is_power_of_two() {
+            return Err(format!(
+                "alignment must be a non-zero power of two, got {align}"
+            ));
+        }
+        let mask = align - 1;
+        let aligned = self
+            .offset
+            .checked_add(mask)
+            .map(|v| v & !mask)
+            .ok_or_else(|| "epoch arena offset overflow during alignment".to_owned())?;
+        let next = aligned
+            .checked_add(size)
+            .ok_or_else(|| "epoch arena offset overflow during allocation".to_owned())?;
+        if next > self.buf.len() {
+            return Err(format!(
+                "epoch arena OOM: need {size} bytes at align {align} (used {}, capacity {})",
+                self.offset,
+                self.buf.len()
+            ));
+        }
+        self.offset = next;
+        Ok(aligned)
+    }
+
+    /// O(1) bulk reset of the arena offset to zero without freeing backing storage.
+    pub fn reset(&mut self) {
+        self.offset = 0;
+    }
+
+    /// Number of bytes currently consumed in the arena (including alignment padding).
+    pub fn used(&self) -> usize {
+        self.offset
+    }
+
+    /// Total byte capacity of the arena.
+    pub fn capacity(&self) -> usize {
+        self.buf.len()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,6 +230,8 @@ mod tests {
         let hpp = runtime_helpers_hpp_source();
         let ph = silicon_probe_h_source();
         let pc = silicon_probe_c_source();
+        let ah = epoch_arena_h_source();
+        let ac = epoch_arena_c_source();
         assert!(h.contains("AionSliceU8"));
         assert!(h.contains("AionSliceMutU8"));
         assert!(h.contains("aion_write_stdout"));
@@ -172,6 +246,61 @@ mod tests {
         assert!(hpp.contains("vzeroupper_guard"));
         assert!(ph.contains("aion_probe_silicon"));
         assert!(pc.contains("libcuda.so.1"));
+        assert!(ah.contains("AionEpochArena"));
+        assert!(ah.contains("aion_arena_init"));
+        assert!(ah.contains("aion_arena_alloc"));
+        assert!(ah.contains("aion_arena_reset"));
+        assert!(ah.contains("aion_arena_used"));
+        assert!(ah.contains("aion_arena_capacity"));
+        assert!(ah.contains("aion_arena_destroy"));
+        assert!(ac.contains("aligned_alloc"));
+        assert!(ac.contains("aion_arena_init"));
+        assert!(ac.contains("aion_arena_alloc"));
+        assert!(ac.contains("aion_arena_reset"));
+        assert!(ac.contains("aion_arena_used"));
+        assert!(ac.contains("aion_arena_capacity"));
+        assert!(ac.contains("aion_arena_destroy"));
+    }
+
+    #[test]
+    fn epoch_arena_align_reset_and_oom() {
+        let mut arena = EpochArena::new(256).expect("arena init succeeds");
+        assert_eq!(arena.used(), 0);
+        assert_eq!(arena.capacity(), 256);
+
+        // Reject invalid (non-power-of-two) alignments without advancing offset.
+        assert!(arena.alloc_slice_offset(8, 0).is_err());
+        assert!(arena.alloc_slice_offset(8, 3).is_err());
+        assert!(arena.alloc_slice_offset(8, 6).is_err());
+        assert_eq!(arena.used(), 0);
+
+        // Allocate with varying alignments (1, 64, 16).
+        assert_eq!(arena.alloc_slice_offset(5, 1).unwrap(), 0);
+        assert_eq!(arena.used(), 5);
+        assert_eq!(arena.alloc_slice_offset(12, 64).unwrap(), 64);
+        assert_eq!(arena.used(), 76);
+        assert_eq!(arena.alloc_slice_offset(16, 16).unwrap(), 80);
+        assert_eq!(arena.used(), 96);
+
+        // Overflow must fail cleanly without mutating offset.
+        assert!(arena.alloc_slice_offset(usize::MAX, 64).is_err());
+        assert_eq!(arena.used(), 96);
+
+        // Fill remaining bytes exactly, then verify OOM leaves offset unchanged.
+        assert_eq!(arena.alloc_slice_offset(160, 1).unwrap(), 96);
+        assert_eq!(arena.used(), 256);
+        assert!(arena.alloc_slice_offset(1, 1).is_err());
+        assert_eq!(arena.used(), 256);
+
+        // O(1) bulk reset restores offset to 0 and preserves capacity.
+        arena.reset();
+        assert_eq!(arena.used(), 0);
+        assert_eq!(arena.capacity(), 256);
+        assert_eq!(arena.alloc_slice_offset(32, 64).unwrap(), 0);
+        assert_eq!(arena.used(), 32);
+
+        // Oversized arena creation fails safely.
+        assert!(EpochArena::new(usize::MAX).is_err());
     }
 
     #[test]
