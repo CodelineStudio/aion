@@ -1157,9 +1157,18 @@ impl Parser {
                 Ok(expr)
             }
             TokenKind::LParen => {
-                self.next();
-                let expr = self.parse_expr(depth + 1)?;
-                self.expect(&TokenKind::RParen, "add_rparen")?;
+                let mut paren_depth = depth;
+                let mut rparen_count = 0usize;
+                while matches!(self.peek_kind(), TokenKind::LParen) {
+                    paren_depth += 1;
+                    self.check_depth(paren_depth)?;
+                    self.next();
+                    rparen_count += 1;
+                }
+                let expr = self.parse_expr(paren_depth)?;
+                for _ in 0..rparen_count {
+                    self.expect(&TokenKind::RParen, "add_rparen")?;
+                }
                 Ok(expr)
             }
             TokenKind::Ident(ident) => {
