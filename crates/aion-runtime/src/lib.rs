@@ -2,6 +2,7 @@
 //! `aion-runtime`: Boot silicon/DLL gate, arenas, `AionAbiV1` shims & flight recorder.
 
 pub mod hotswap;
+pub mod ring_dma;
 pub mod transcode;
 
 use std::time::Instant;
