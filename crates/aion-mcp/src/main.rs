@@ -305,6 +305,20 @@ fn run() -> Result<(), CliError> {
                 Err(CliError::Silent)
             }
         }
+        "route" => {
+            let ropts = parse_route_args(&args[1..])?;
+            let nodes = load_module(ropts.file)?;
+            let decisions = aion_codegen_accel::route_module(
+                &nodes,
+                ropts.bytes,
+                ropts.residency,
+                ropts.gpu_saturated,
+            );
+            let json = serde_json::to_string_pretty(&decisions)
+                .map_err(|e| format!("failed to serialize route decisions: {e}"))?;
+            println!("{json}");
+            Ok(())
+        }
         "verify" => {
             let opts = parse_verify_args(&args[1..])?;
             let nodes = load_module(opts.file)?;
@@ -771,6 +785,69 @@ fn parse_gpu_check_args(rest: &[String]) -> Result<(&str, u32), String> {
     }
     let file = file.ok_or_else(|| usage.to_owned())?;
     Ok((file, mem_cap_mb))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct RouteCliArgs<'a> {
+    file: &'a str,
+    bytes: u64,
+    residency: aion_codegen_accel::Residency,
+    gpu_saturated: bool,
+}
+
+fn parse_residency(val: &str) -> Result<aion_codegen_accel::Residency, String> {
+    match val {
+        "host" => Ok(aion_codegen_accel::Residency::Host),
+        "vram" => Ok(aion_codegen_accel::Residency::Vram),
+        "cold" => Ok(aion_codegen_accel::Residency::Cold),
+        other => Err(format!(
+            "invalid --residency value '{other}' (expected host, vram, or cold)"
+        )),
+    }
+}
+
+fn parse_route_args(rest: &[String]) -> Result<RouteCliArgs<'_>, String> {
+    let usage = "usage: aion route <file.aion> [--bytes=<N>] [--residency=host|vram|cold] [--gpu-saturated]";
+    let mut file: Option<&str> = None;
+    let mut bytes: u64 = 1_048_576;
+    let mut residency = aion_codegen_accel::Residency::Host;
+    let mut gpu_saturated = false;
+    let mut i = 0;
+    while i < rest.len() {
+        let arg = rest[i].as_str();
+        if let Some(val) = arg.strip_prefix("--bytes=") {
+            bytes = parse_u64_flag("--bytes", val)?;
+            i += 1;
+        } else if arg == "--bytes" {
+            let val = rest.get(i + 1).ok_or_else(|| usage.to_owned())?;
+            bytes = parse_u64_flag("--bytes", val)?;
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--residency=") {
+            residency = parse_residency(val)?;
+            i += 1;
+        } else if arg == "--residency" {
+            let val = rest.get(i + 1).ok_or_else(|| usage.to_owned())?;
+            residency = parse_residency(val)?;
+            i += 2;
+        } else if arg == "--gpu-saturated" {
+            gpu_saturated = true;
+            i += 1;
+        } else if arg.starts_with('-') {
+            return Err(format!("unexpected flag '{arg}' ({usage})"));
+        } else if file.is_none() {
+            file = Some(arg);
+            i += 1;
+        } else {
+            return Err(format!("unexpected positional argument '{arg}' ({usage})"));
+        }
+    }
+    let file = file.ok_or_else(|| usage.to_owned())?;
+    Ok(RouteCliArgs {
+        file,
+        bytes,
+        residency,
+        gpu_saturated,
+    })
 }
 
 fn parse_tier(val: &str) -> Result<CodegenTier, String> {
@@ -1641,6 +1718,7 @@ fn print_usage() {
     eprintln!("  aion spirv-check <file.aion>");
     eprintln!("  aion view <file.aion> --lang=cpp23|rust|cuda|slang [--tier=1|2]");
     eprintln!("  aion gpu-check <file.aion> [--mem-cap-mb=1536]");
+    eprintln!("  aion route <file.aion> [--bytes=<N>] [--residency=host|vram|cold] [--gpu-saturated]");
     eprintln!("  aion verify <file.aion> [--esbmc-timeout-ms=N] [--no-fuzz] [--no-esbmc] [--no-shadow] [--json]");
     eprintln!("  aion build <file.aion> -o <exe> [--verify] [--opt=O2|O3] [--march=<cpu>] [--esbmc-timeout-ms=N]");
     eprintln!("  aion build-mix <file.aim> (-o <exe> | --lib [--out-dir=<dir>]) [--verify] [--opt=O2|O3] [--march=<cpu>] [--esbmc-timeout-ms=N]");
@@ -1778,5 +1856,47 @@ fn demo.main()->rc:i32{
         assert!(parse_minimodel_compile_args(&args(&["a.mlir", "--backend="])).is_err());
         assert!(parse_minimodel_compile_args(&args(&["a.mlir", "--bogus"])).is_err());
         assert!(parse_minimodel_compile_args(&args(&["a.mlir", "b.mlir"])).is_err());
+    }
+
+    #[test]
+    fn parses_route_args_and_flags() {
+        let defaults = args(&["kernels.aion"]);
+        let parsed = parse_route_args(&defaults).expect("parses default route args");
+        assert_eq!(parsed.file, "kernels.aion");
+        assert_eq!(parsed.bytes, 1_048_576);
+        assert_eq!(parsed.residency, aion_codegen_accel::Residency::Host);
+        assert!(!parsed.gpu_saturated);
+
+        let eq_flags = args(&[
+            "kernels.aion",
+            "--bytes=8388608",
+            "--residency=vram",
+            "--gpu-saturated",
+        ]);
+        let parsed_eq = parse_route_args(&eq_flags).expect("parses = route flags");
+        assert_eq!(parsed_eq.file, "kernels.aion");
+        assert_eq!(parsed_eq.bytes, 8_388_608);
+        assert_eq!(parsed_eq.residency, aion_codegen_accel::Residency::Vram);
+        assert!(parsed_eq.gpu_saturated);
+
+        let space_flags = args(&[
+            "--bytes",
+            "65536",
+            "--residency",
+            "cold",
+            "kernels.aion",
+        ]);
+        let parsed_space = parse_route_args(&space_flags).expect("parses space route flags");
+        assert_eq!(parsed_space.file, "kernels.aion");
+        assert_eq!(parsed_space.bytes, 65_536);
+        assert_eq!(parsed_space.residency, aion_codegen_accel::Residency::Cold);
+        assert!(!parsed_space.gpu_saturated);
+
+        assert!(parse_route_args(&args(&[])).is_err());
+        assert!(parse_route_args(&args(&["--gpu-saturated"])).is_err());
+        assert!(parse_route_args(&args(&["a.aion", "--bytes=nope"])).is_err());
+        assert!(parse_route_args(&args(&["a.aion", "--residency=tpu"])).is_err());
+        assert!(parse_route_args(&args(&["a.aion", "--bogus"])).is_err());
+        assert!(parse_route_args(&args(&["a.aion", "b.aion"])).is_err());
     }
 }
