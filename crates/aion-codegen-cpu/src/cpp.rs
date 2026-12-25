@@ -2662,6 +2662,368 @@ fn emit_elementwise_f32_loop(
     Ok(())
 }
 
+struct ElementwiseIntLoop<'a> {
+    dst_name: &'a str,
+    elem_ty: Type,
+    rhs: &'a Expr,
+    slices: Vec<&'a str>,
+}
+
+fn is_elementwise_int_type(ty: &Type) -> bool {
+    matches!(ty, Type::U8 | Type::U32 | Type::I32)
+}
+
+fn is_int_slice_or_mut(ty: &Type, elem_ty: &Type) -> bool {
+    matches!(ty, Type::Slice { elem } | Type::SliceMut { elem } if elem.as_ref() == elem_ty)
+}
+
+fn match_int_index_get<'a>(expr: &'a Expr, var: &str, elem_ty: &Type) -> Option<&'a str> {
+    let Expr::IndexGet {
+        base,
+        index,
+        elem_type,
+    } = expr
+    else {
+        return None;
+    };
+    if elem_type != elem_ty {
+        return None;
+    }
+    let Expr::Ref(slice_name) = base.as_ref() else {
+        return None;
+    };
+    if !matches!(index.as_ref(), Expr::Ref(idx_var) if idx_var == var) {
+        return None;
+    }
+    Some(slice_name.as_str())
+}
+
+fn is_matching_int_lit(lit: &ScalarLit, elem_ty: &Type) -> bool {
+    matches!(
+        (elem_ty, lit),
+        (Type::U8, ScalarLit::U8(_))
+            | (Type::U32, ScalarLit::U32(_))
+            | (Type::I32, ScalarLit::I32(_))
+    )
+}
+
+fn int_shift_const_val(expr: &Expr, elem_ty: &Type) -> Option<u32> {
+    let bits = int_bit_width(elem_ty);
+    let shift = match expr {
+        Expr::Lit(ScalarLit::U8(v)) => u64::from(*v),
+        Expr::Lit(ScalarLit::U16(v)) => u64::from(*v),
+        Expr::Lit(ScalarLit::U32(v)) => u64::from(*v),
+        Expr::Lit(ScalarLit::U64(v)) => *v,
+        Expr::Lit(ScalarLit::I8(v)) if *v >= 0 => *v as u64,
+        Expr::Lit(ScalarLit::I16(v)) if *v >= 0 => *v as u64,
+        Expr::Lit(ScalarLit::I32(v)) if *v >= 0 => *v as u64,
+        Expr::Lit(ScalarLit::I64(v)) if *v >= 0 => *v as u64,
+        _ => return None,
+    };
+    if shift < u64::from(bits) {
+        u32::try_from(shift).ok()
+    } else {
+        None
+    }
+}
+
+fn validate_elementwise_int_expr<'a>(
+    expr: &'a Expr,
+    var: &str,
+    dst_name: &str,
+    elem_ty: &Type,
+    env: &[(String, Type)],
+    mut_vars: &BTreeMap<String, bool>,
+    slices: &mut Vec<&'a str>,
+) -> bool {
+    match expr {
+        Expr::Lit(lit) => is_matching_int_lit(lit, elem_ty),
+        Expr::Ref(name) => {
+            if name == var || name == dst_name {
+                return false;
+            }
+            if mut_vars.get(name.as_str()).copied().unwrap_or(false) {
+                return false;
+            }
+            env.iter()
+                .rev()
+                .find(|(n, _)| n == name)
+                .is_some_and(|(_, t)| t == elem_ty)
+        }
+        Expr::IndexGet { .. } => {
+            let Some(slice_name) = match_int_index_get(expr, var, elem_ty) else {
+                return false;
+            };
+            if slice_name == var {
+                return false;
+            }
+            let Some((_, s_ty)) = env.iter().rev().find(|(n, _)| n == slice_name) else {
+                return false;
+            };
+            if !is_int_slice_or_mut(s_ty, elem_ty) {
+                return false;
+            }
+            if !slices.contains(&slice_name) {
+                slices.push(slice_name);
+            }
+            true
+        }
+        Expr::ScalarAlu {
+            op,
+            ty,
+            args,
+            overflow,
+            ..
+        } => {
+            if ty != elem_ty || args.len() != 2 {
+                return false;
+            }
+            match op.as_str() {
+                "add" | "sub" | "mul" => {
+                    overflow.as_deref() == Some("wrap")
+                        && args.iter().all(|a| {
+                            validate_elementwise_int_expr(
+                                a, var, dst_name, elem_ty, env, mut_vars, slices,
+                            )
+                        })
+                }
+                "and" | "or" | "xor" => {
+                    overflow.is_none()
+                        && args.iter().all(|a| {
+                            validate_elementwise_int_expr(
+                                a, var, dst_name, elem_ty, env, mut_vars, slices,
+                            )
+                        })
+                }
+                "shl" | "shr_u" => {
+                    overflow.is_none()
+                        && int_shift_const_val(&args[1], elem_ty).is_some()
+                        && validate_elementwise_int_expr(
+                            &args[0], var, dst_name, elem_ty, env, mut_vars, slices,
+                        )
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn match_elementwise_int_loop<'a>(
+    var: &str,
+    ty: &Type,
+    step: Option<&Expr>,
+    body: &'a Expr,
+    env: &[(String, Type)],
+    mut_vars: &BTreeMap<String, bool>,
+) -> Option<ElementwiseIntLoop<'a>> {
+    if !is_unsigned_int_type(ty) {
+        return None;
+    }
+    if let Some(step_expr) = step {
+        if uint_const_val(step_expr) != Some(1) {
+            return None;
+        }
+    }
+    let Expr::SetMut {
+        target: dst_name,
+        field: None,
+        index: Some(dst_idx),
+        val: rhs,
+        body: set_body,
+    } = unwrap_single_seq(body)
+    else {
+        return None;
+    };
+    if !matches!(unwrap_single_seq(set_body), Expr::Unit) {
+        return None;
+    }
+    if dst_name == var {
+        return None;
+    }
+    if !matches!(dst_idx.as_ref(), Expr::Ref(idx_var) if idx_var == var) {
+        return None;
+    }
+    let elem_ty = match env.iter().rev().find(|(n, _)| n == dst_name).map(|(_, t)| t)? {
+        Type::SliceMut { elem } if is_elementwise_int_type(elem.as_ref()) => {
+            elem.as_ref().clone()
+        }
+        _ => return None,
+    };
+    let mut slices = vec![dst_name.as_str()];
+    if !validate_elementwise_int_expr(
+        rhs.as_ref(),
+        var,
+        dst_name.as_str(),
+        &elem_ty,
+        env,
+        mut_vars,
+        &mut slices,
+    ) {
+        return None;
+    }
+    Some(ElementwiseIntLoop {
+        dst_name: dst_name.as_str(),
+        elem_ty,
+        rhs: rhs.as_ref(),
+        slices,
+    })
+}
+
+fn emit_elementwise_int_expr(
+    expr: &Expr,
+    fn_id: &str,
+    var: &str,
+    elem_ty: &Type,
+    idx_var: &str,
+) -> Result<String, AionDiagnostic> {
+    let t_cpp = cpp_type(elem_ty);
+    let u_cpp = unsigned_arith_type(elem_ty);
+    let wrap_to_t = |expr_u: String| -> String {
+        if t_cpp == u_cpp {
+            expr_u
+        } else {
+            format!("static_cast<{t_cpp}>({expr_u})")
+        }
+    };
+    match expr {
+        Expr::Lit(lit) if is_matching_int_lit(lit, elem_ty) => Ok(emit_scalar_lit(lit)),
+        Expr::Ref(name) => Ok(mangle_var(name)),
+        Expr::IndexGet { .. } => {
+            if let Some(slice_name) = match_int_index_get(expr, var, elem_ty) {
+                Ok(format!("{}.ptr[{idx_var}]", mangle_var(slice_name)))
+            } else {
+                Err(codegen_diag(
+                    "E_CODEGEN_INTERNAL",
+                    fn_id,
+                    "expected validated integer slice load",
+                ))
+            }
+        }
+        Expr::ScalarAlu {
+            op,
+            ty,
+            args,
+            overflow,
+            ..
+        } if ty == elem_ty => match (op.as_str(), args.as_slice(), overflow.as_deref()) {
+            ("add" | "sub" | "mul", [a, b], Some("wrap")) => {
+                let sym = match op.as_str() {
+                    "add" => "+",
+                    "sub" => "-",
+                    _ => "*",
+                };
+                let lhs = emit_elementwise_int_expr(a, fn_id, var, elem_ty, idx_var)?;
+                let rhs = emit_elementwise_int_expr(b, fn_id, var, elem_ty, idx_var)?;
+                Ok(wrap_to_t(format!(
+                    "(static_cast<{u_cpp}>({lhs}) {sym} static_cast<{u_cpp}>({rhs}))"
+                )))
+            }
+            ("and" | "or" | "xor", [a, b], None) => {
+                let sym = match op.as_str() {
+                    "and" => "&",
+                    "or" => "|",
+                    _ => "^",
+                };
+                let lhs = emit_elementwise_int_expr(a, fn_id, var, elem_ty, idx_var)?;
+                let rhs = emit_elementwise_int_expr(b, fn_id, var, elem_ty, idx_var)?;
+                Ok(wrap_to_t(format!(
+                    "(static_cast<{u_cpp}>({lhs}) {sym} static_cast<{u_cpp}>({rhs}))"
+                )))
+            }
+            ("shl" | "shr_u", [a, b], None) => {
+                let Some(shift) = int_shift_const_val(b, elem_ty) else {
+                    return Err(codegen_diag(
+                        "E_CODEGEN_INTERNAL",
+                        fn_id,
+                        "expected validated constant integer shift",
+                    ));
+                };
+                let sym = if op == "shl" { "<<" } else { ">>" };
+                let lhs = emit_elementwise_int_expr(a, fn_id, var, elem_ty, idx_var)?;
+                Ok(wrap_to_t(format!(
+                    "(static_cast<{u_cpp}>({lhs}) {sym} {shift}u)"
+                )))
+            }
+            _ => Err(codegen_diag(
+                "E_CODEGEN_INTERNAL",
+                fn_id,
+                "expected validated elementwise integer op",
+            )),
+        },
+        _ => Err(codegen_diag(
+            "E_CODEGEN_INTERNAL",
+            fn_id,
+            "expected validated elementwise integer expr",
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_elementwise_int_loop(
+    ctx: &mut CppCtx<'_>,
+    out: &mut String,
+    fn_id: &str,
+    tier: CodegenTier,
+    var: &str,
+    ty: &Type,
+    start: &Expr,
+    end: &Expr,
+    matched: &ElementwiseIntLoop<'_>,
+    indent: usize,
+    env: &[(String, Type)],
+) -> Result<(), AionDiagnostic> {
+    ctx.needs_helpers = true;
+    let pad = "    ".repeat(indent);
+    let inner_pad = "    ".repeat(indent + 1);
+    let body_pad = "    ".repeat(indent + 2);
+    let loop_pad = "    ".repeat(indent + 3);
+    let ty_cpp = cpp_type(ty);
+    let dst_cpp = mangle_var(matched.dst_name);
+    let start_cpp = emit_expr(ctx, fn_id, tier, start, env)?;
+    let end_cpp = emit_expr(ctx, fn_id, tier, end, env)?;
+
+    let cid = ctx.tmp_counter;
+    ctx.tmp_counter += 1;
+    let st_v = format!("__aion_ewi_st_{cid}");
+    let en_v = format!("__aion_ewi_en_{cid}");
+    let en_sz_v = format!("__aion_ewi_en_sz_{cid}");
+    let i_v = format!("__aion_ewi_i_{cid}");
+    let rhs_cpp = emit_elementwise_int_expr(matched.rhs, fn_id, var, &matched.elem_ty, &i_v)?;
+
+    let checks = matched
+        .slices
+        .iter()
+        .map(|s| {
+            let s_cpp = mangle_var(s);
+            format!("{s_cpp}.ptr == nullptr || {en_sz_v} > {s_cpp}.len")
+        })
+        .collect::<Vec<_>>()
+        .join(" || ");
+
+    let _ = writeln!(out, "{pad}{{");
+    let _ = writeln!(out, "{inner_pad}const {ty_cpp} {st_v} = {start_cpp};");
+    let _ = writeln!(out, "{inner_pad}const {ty_cpp} {en_v} = {end_cpp};");
+    let _ = writeln!(out, "{inner_pad}if ({st_v} < {en_v}) {{");
+    let _ = writeln!(
+        out,
+        "{body_pad}const std::size_t {en_sz_v} = static_cast<std::size_t>({en_v});"
+    );
+    let _ = writeln!(out, "{body_pad}if ({checks}) {{ __builtin_trap(); }}");
+    let _ = writeln!(out, "#if defined(__clang__)");
+    let _ = writeln!(out, "{body_pad}#pragma clang loop vectorize(enable)");
+    let _ = writeln!(out, "#endif");
+    let _ = writeln!(
+        out,
+        "{body_pad}for (std::size_t {i_v} = static_cast<std::size_t>({st_v}); {i_v} < {en_sz_v}; ++{i_v}) {{"
+    );
+    let _ = writeln!(out, "{loop_pad}{dst_cpp}.ptr[{i_v}] = {rhs_cpp};");
+    let _ = writeln!(out, "{body_pad}}}");
+    let _ = writeln!(out, "{inner_pad}}}");
+    let _ = writeln!(out, "{pad}}}");
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_for_range_stmt(
     ctx: &mut CppCtx<'_>,
@@ -2695,6 +3057,11 @@ fn emit_for_range_stmt(
     if let Some(ew_loop) = match_elementwise_f32_loop(var, ty, step, body, env, &ctx.mut_vars) {
         return emit_elementwise_f32_loop(
             ctx, out, fn_id, tier, var, ty, start, end, &ew_loop, indent, env,
+        );
+    }
+    if let Some(ewi_loop) = match_elementwise_int_loop(var, ty, step, body, env, &ctx.mut_vars) {
+        return emit_elementwise_int_loop(
+            ctx, out, fn_id, tier, var, ty, start, end, &ewi_loop, indent, env,
         );
     }
     let pad = "    ".repeat(indent);
@@ -5060,6 +5427,331 @@ mod tests {
             assert!(cpp.contains("std::fma(std::sqrt(std::fabs(src.ptr[__aion_ew_i_2])), (-(((src.ptr[__aion_ew_i_2]) / (std::bit_cast<float>(UINT32_C(1073741824)))))), ((src.ptr[__aion_ew_i_2]) - (std::bit_cast<float>(UINT32_C(1065353216)))))"));
             assert_eq!(cpp.matches("aion_rt::index_get<true>(").count(), 2);
             assert_eq!(cpp.matches("aion_rt::index_set<true>(").count(), 2);
+        }
+    }
+
+    #[test]
+    fn auto_vectorizes_elementwise_int_loop() {
+        let slice_of = |t: Type| Type::Slice { elem: Box::new(t) };
+        let slice_mut_of = |t: Type| Type::SliceMut { elem: Box::new(t) };
+        let alu_int = |op: &str, ty: Type, args: Vec<Expr>, overflow: Option<&str>| Expr::ScalarAlu {
+            op: op.to_owned(),
+            ty,
+            args,
+            overflow: overflow.map(str::to_owned),
+            rounding: None,
+        };
+        let idx_int = |slice: &str, elem_type: Type| Expr::IndexGet {
+            base: Box::new(Expr::Ref(slice.to_owned())),
+            index: Box::new(Expr::Ref("i".to_owned())),
+            elem_type,
+        };
+        let for_set = |target: &str, step: Option<Expr>, val: Expr| Expr::ForRange {
+            var: "i".to_owned(),
+            ty: Type::U32,
+            start: Box::new(Expr::Lit(ScalarLit::U32(0))),
+            end: Box::new(Expr::Ref("n".to_owned())),
+            step: step.map(Box::new),
+            unroll: None,
+            invariant: None,
+            decreases: None,
+            body: Box::new(Expr::SetMut {
+                target: target.to_owned(),
+                field: None,
+                index: Some(Box::new(Expr::Ref("i".to_owned()))),
+                val: Box::new(val),
+                body: Box::new(Expr::Unit),
+            }),
+        };
+
+        // 1. u32 wrapping add/xor/shift:
+        //    set out[i] = alu::xor<u32>(alu::add<u32>(a[i], k)[overflow=wrap], alu::shl<u32>(b[i], u32(3)));
+        let u32_mix = test_fn(
+            "ewi.u32_mix",
+            vec![
+                Param {
+                    name: "out".to_owned(),
+                    ty: slice_mut_of(Type::U32),
+                },
+                Param {
+                    name: "a".to_owned(),
+                    ty: slice_of(Type::U32),
+                },
+                Param {
+                    name: "b".to_owned(),
+                    ty: slice_of(Type::U32),
+                },
+                Param {
+                    name: "k".to_owned(),
+                    ty: Type::U32,
+                },
+                Param {
+                    name: "n".to_owned(),
+                    ty: Type::U32,
+                },
+            ],
+            Type::Unit,
+            for_set(
+                "out",
+                None,
+                alu_int(
+                    "xor",
+                    Type::U32,
+                    vec![
+                        alu_int(
+                            "add",
+                            Type::U32,
+                            vec![idx_int("a", Type::U32), Expr::Ref("k".to_owned())],
+                            Some("wrap"),
+                        ),
+                        alu_int(
+                            "shl",
+                            Type::U32,
+                            vec![idx_int("b", Type::U32), Expr::Lit(ScalarLit::U32(3))],
+                            None,
+                        ),
+                    ],
+                    None,
+                ),
+            ),
+        );
+
+        // 2. i32 wrapping add (must emit unsigned std::uint32_t arithmetic).
+        let i32_wrap_add = test_fn(
+            "ewi.i32_wrap_add",
+            vec![
+                Param {
+                    name: "out".to_owned(),
+                    ty: slice_mut_of(Type::I32),
+                },
+                Param {
+                    name: "a".to_owned(),
+                    ty: slice_of(Type::I32),
+                },
+                Param {
+                    name: "b".to_owned(),
+                    ty: slice_of(Type::I32),
+                },
+                Param {
+                    name: "n".to_owned(),
+                    ty: Type::U32,
+                },
+            ],
+            Type::Unit,
+            for_set(
+                "out",
+                Some(Expr::Lit(ScalarLit::U32(1))),
+                alu_int(
+                    "add",
+                    Type::I32,
+                    vec![idx_int("a", Type::I32), idx_int("b", Type::I32)],
+                    Some("wrap"),
+                ),
+            ),
+        );
+
+        // 3. u8 bitwise xor mask.
+        let u8_xor_mask = test_fn(
+            "ewi.u8_xor_mask",
+            vec![
+                Param {
+                    name: "out".to_owned(),
+                    ty: slice_mut_of(Type::U8),
+                },
+                Param {
+                    name: "a".to_owned(),
+                    ty: slice_of(Type::U8),
+                },
+                Param {
+                    name: "n".to_owned(),
+                    ty: Type::U32,
+                },
+            ],
+            Type::Unit,
+            for_set(
+                "out",
+                None,
+                alu_int(
+                    "xor",
+                    Type::U8,
+                    vec![idx_int("a", Type::U8), Expr::Lit(ScalarLit::U8(0x5a))],
+                    None,
+                ),
+            ),
+        );
+
+        // 4. Reject overflow=trap.
+        let reject_trap = test_fn(
+            "ewi.reject_trap",
+            vec![
+                Param {
+                    name: "out".to_owned(),
+                    ty: slice_mut_of(Type::U32),
+                },
+                Param {
+                    name: "a".to_owned(),
+                    ty: slice_of(Type::U32),
+                },
+                Param {
+                    name: "k".to_owned(),
+                    ty: Type::U32,
+                },
+                Param {
+                    name: "n".to_owned(),
+                    ty: Type::U32,
+                },
+            ],
+            Type::Unit,
+            for_set(
+                "out",
+                None,
+                alu_int(
+                    "add",
+                    Type::U32,
+                    vec![idx_int("a", Type::U32), Expr::Ref("k".to_owned())],
+                    Some("trap"),
+                ),
+            ),
+        );
+
+        // 5. Reject overflow=sat.
+        let reject_sat = test_fn(
+            "ewi.reject_sat",
+            vec![
+                Param {
+                    name: "out".to_owned(),
+                    ty: slice_mut_of(Type::U32),
+                },
+                Param {
+                    name: "a".to_owned(),
+                    ty: slice_of(Type::U32),
+                },
+                Param {
+                    name: "k".to_owned(),
+                    ty: Type::U32,
+                },
+                Param {
+                    name: "n".to_owned(),
+                    ty: Type::U32,
+                },
+            ],
+            Type::Unit,
+            for_set(
+                "out",
+                None,
+                alu_int(
+                    "add",
+                    Type::U32,
+                    vec![idx_int("a", Type::U32), Expr::Ref("k".to_owned())],
+                    Some("sat"),
+                ),
+            ),
+        );
+
+        // 6. Reject variable shift amount.
+        let reject_var_shift = test_fn(
+            "ewi.reject_var_shift",
+            vec![
+                Param {
+                    name: "out".to_owned(),
+                    ty: slice_mut_of(Type::U32),
+                },
+                Param {
+                    name: "a".to_owned(),
+                    ty: slice_of(Type::U32),
+                },
+                Param {
+                    name: "sh".to_owned(),
+                    ty: Type::U32,
+                },
+                Param {
+                    name: "n".to_owned(),
+                    ty: Type::U32,
+                },
+            ],
+            Type::Unit,
+            for_set(
+                "out",
+                None,
+                alu_int(
+                    "shl",
+                    Type::U32,
+                    vec![idx_int("a", Type::U32), Expr::Ref("sh".to_owned())],
+                    None,
+                ),
+            ),
+        );
+
+        // 7. Reject shift amount >= bit_width(T).
+        let reject_shift_oob = test_fn(
+            "ewi.reject_shift_oob",
+            vec![
+                Param {
+                    name: "out".to_owned(),
+                    ty: slice_mut_of(Type::U32),
+                },
+                Param {
+                    name: "a".to_owned(),
+                    ty: slice_of(Type::U32),
+                },
+                Param {
+                    name: "n".to_owned(),
+                    ty: Type::U32,
+                },
+            ],
+            Type::Unit,
+            for_set(
+                "out",
+                None,
+                alu_int(
+                    "shl",
+                    Type::U32,
+                    vec![idx_int("a", Type::U32), Expr::Lit(ScalarLit::U32(32))],
+                    None,
+                ),
+            ),
+        );
+
+        let nodes = vec![
+            u32_mix,
+            i32_wrap_add,
+            u8_xor_mask,
+            reject_trap,
+            reject_sat,
+            reject_var_shift,
+            reject_shift_oob,
+        ];
+        for tier in [CodegenTier::Tier1SmtProved, CodegenTier::Tier2FuzzSanitized] {
+            let cpp = emit_cpp23_with_options(
+                &nodes,
+                "ewi.aion",
+                &CodegenOptions {
+                    default_tier: tier,
+                    ..CodegenOptions::default()
+                },
+            )
+            .expect("emit succeeds");
+            assert_eq!(cpp.matches("#pragma clang loop vectorize(enable)").count(), 3);
+            assert!(cpp.contains(
+                "if (out.ptr == nullptr || __aion_ewi_en_sz_0 > out.len || a.ptr == nullptr || __aion_ewi_en_sz_0 > a.len || b.ptr == nullptr || __aion_ewi_en_sz_0 > b.len) { __builtin_trap(); }"
+            ));
+            assert!(cpp.contains(
+                "out.ptr[__aion_ewi_i_0] = (static_cast<std::uint32_t>((static_cast<std::uint32_t>(a.ptr[__aion_ewi_i_0]) + static_cast<std::uint32_t>(k))) ^ static_cast<std::uint32_t>((static_cast<std::uint32_t>(b.ptr[__aion_ewi_i_0]) << 3u)));"
+            ));
+            assert!(cpp.contains(
+                "if (out.ptr == nullptr || __aion_ewi_en_sz_1 > out.len || a.ptr == nullptr || __aion_ewi_en_sz_1 > a.len || b.ptr == nullptr || __aion_ewi_en_sz_1 > b.len) { __builtin_trap(); }"
+            ));
+            assert!(cpp.contains(
+                "out.ptr[__aion_ewi_i_1] = static_cast<std::int32_t>((static_cast<std::uint32_t>(a.ptr[__aion_ewi_i_1]) + static_cast<std::uint32_t>(b.ptr[__aion_ewi_i_1])));"
+            ));
+            assert!(cpp.contains(
+                "if (out.ptr == nullptr || __aion_ewi_en_sz_2 > out.len || a.ptr == nullptr || __aion_ewi_en_sz_2 > a.len) { __builtin_trap(); }"
+            ));
+            assert!(cpp.contains(
+                "out.ptr[__aion_ewi_i_2] = static_cast<std::uint8_t>((static_cast<std::uint32_t>(a.ptr[__aion_ewi_i_2]) ^ static_cast<std::uint32_t>(static_cast<std::uint8_t>(90u))));"
+            ));
+            assert_eq!(cpp.matches("aion_rt::index_get<true>(").count(), 4);
+            assert_eq!(cpp.matches("aion_rt::index_set<true>(").count(), 4);
         }
     }
 }
