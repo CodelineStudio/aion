@@ -51,7 +51,16 @@ fn lz4.decompress_block(src:Slice<u8>,dst:SliceMut<u8>,src_len:u32,dst_cap:u32)-
     if(alu::gt_u<bool>(lit_len,alu::sub<u32>(dst_cap,op)[overflow=trap])){
       return i32(-1);
     }
-    for lk:u32 in u32(0)..lit_len{
+    let lit_chunks:u32=alu::div_u<u32>(lit_len,u32(16));
+    let lit_vec_bytes:u32=alu::mul<u32>(lit_chunks,u32(16))[overflow=trap];
+    for li:u32 in u32(0)..lit_chunks{
+      let li_off:u32=alu::mul<u32>(li,u32(16))[overflow=trap];
+      let lsrc:u32=alu::add<u32>(ip,li_off)[overflow=trap];
+      let ldst:u32=alu::add<u32>(op,li_off)[overflow=trap];
+      let lvec:Vec<u8,16>=simd::vload<u8,16>(src,lsrc);
+      simd::vstore<u8,16>(dst,ldst,lvec);
+    }
+    for lk:u32 in lit_vec_bytes..lit_len{
       let lit_src_idx:u32=alu::add<u32>(ip,lk)[overflow=trap];
       let lit_dst_idx:u32=alu::add<u32>(op,lk)[overflow=trap];
       let lit_b:u8=src[lit_src_idx]:u8;
@@ -102,11 +111,29 @@ fn lz4.decompress_block(src:Slice<u8>,dst:SliceMut<u8>,src_len:u32,dst_cap:u32)-
       return i32(-1);
     }
     let match_pos:u32=alu::sub<u32>(op,offset)[overflow=trap];
-    for mk:u32 in u32(0)..match_len{
-      let match_src_idx:u32=alu::add<u32>(match_pos,mk)[overflow=trap];
-      let match_dst_idx:u32=alu::add<u32>(op,mk)[overflow=trap];
-      let match_b:u8=dst[match_src_idx]:u8;
-      set dst[match_dst_idx]=match_b;
+    if(alu::ge_u<bool>(offset,u32(16))){
+      let m_chunks:u32=alu::div_u<u32>(match_len,u32(16));
+      let m_vec_bytes:u32=alu::mul<u32>(m_chunks,u32(16))[overflow=trap];
+      for mi:u32 in u32(0)..m_chunks{
+        let mi_off:u32=alu::mul<u32>(mi,u32(16))[overflow=trap];
+        let msrc:u32=alu::add<u32>(match_pos,mi_off)[overflow=trap];
+        let mdst:u32=alu::add<u32>(op,mi_off)[overflow=trap];
+        let mvec:Vec<u8,16>=simd::vload<u8,16>(dst,msrc);
+        simd::vstore<u8,16>(dst,mdst,mvec);
+      }
+      for mk_t:u32 in m_vec_bytes..match_len{
+        let match_t_src_idx:u32=alu::add<u32>(match_pos,mk_t)[overflow=trap];
+        let match_t_dst_idx:u32=alu::add<u32>(op,mk_t)[overflow=trap];
+        let match_t_b:u8=dst[match_t_src_idx]:u8;
+        set dst[match_t_dst_idx]=match_t_b;
+      }
+    }else{
+      for mk:u32 in u32(0)..match_len{
+        let match_src_idx:u32=alu::add<u32>(match_pos,mk)[overflow=trap];
+        let match_dst_idx:u32=alu::add<u32>(op,mk)[overflow=trap];
+        let match_b:u8=dst[match_src_idx]:u8;
+        set dst[match_dst_idx]=match_b;
+      }
     }
     set op=alu::add<u32>(op,match_len)[overflow=trap];
   }
