@@ -11,6 +11,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::time::Instant;
 
 use aion_codegen_cpu::{CodegenOptions, CodegenTier};
 use aion_ir::{
@@ -25,6 +26,8 @@ const DEFAULT_GPU_DIR: &str = "/opt/aion-build/gpu";
 const DEFAULT_MIX_OUT_DIR: &str = "/opt/aion-build/mix_out";
 const DEFAULT_MIX_CACHE_DIR: &str = "/opt/aion-build/mix_cache";
 const DEFAULT_MIX_WORK_DIR: &str = "/opt/aion-build/mix_work";
+const DEFAULT_MINIMODELS_DIR: &str = "/opt/aion-build/minimodels";
+const DEFAULT_IREE_PYTHON: &str = "/opt/aion-venv/bin/python";
 
 enum CliError {
     Message(String),
@@ -417,6 +420,10 @@ fn run() -> Result<(), CliError> {
             let nodes = load_module(ropts.file)?;
             run_module_cmd(&nodes, ropts)
         }
+        "minimodel-compile" => {
+            let mopts = parse_minimodel_compile_args(&args[1..])?;
+            minimodel_compile_cmd(mopts)
+        }
         other => {
             print_usage();
             Err(CliError::Message(format!("unknown subcommand: {other}")))
@@ -467,6 +474,13 @@ struct RunCliArgs<'a> {
     file: &'a str,
     trace: bool,
     march: Option<&'a str>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct MinimodelCompileCliArgs<'a> {
+    input: &'a str,
+    out_path: PathBuf,
+    backend: &'a str,
 }
 
 struct IdiomsCliArgs<'a> {
@@ -1122,6 +1136,136 @@ fn parse_run_args(rest: &[String]) -> Result<RunCliArgs<'_>, String> {
     Ok(RunCliArgs { file, trace, march })
 }
 
+fn parse_minimodel_compile_args(rest: &[String]) -> Result<MinimodelCompileCliArgs<'_>, String> {
+    let usage =
+        "usage: aion minimodel-compile <input.mlir> [--out=<model.vmfb>] [--backend=llvm-cpu]";
+    let mut input: Option<&str> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut backend = "llvm-cpu";
+    let mut i = 0;
+    while i < rest.len() {
+        let arg = rest[i].as_str();
+        if let Some(val) = arg.strip_prefix("--out=") {
+            if val.is_empty() {
+                return Err("--out value must not be empty".to_owned());
+            }
+            out_path = Some(PathBuf::from(val));
+            i += 1;
+        } else if arg == "--out" {
+            let val = rest.get(i + 1).ok_or_else(|| usage.to_owned())?;
+            if val.is_empty() {
+                return Err("--out value must not be empty".to_owned());
+            }
+            out_path = Some(PathBuf::from(val));
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--backend=") {
+            if val.is_empty() {
+                return Err("--backend value must not be empty".to_owned());
+            }
+            backend = val;
+            i += 1;
+        } else if arg == "--backend" {
+            let val = rest.get(i + 1).ok_or_else(|| usage.to_owned())?;
+            if val.is_empty() {
+                return Err("--backend value must not be empty".to_owned());
+            }
+            backend = val.as_str();
+            i += 2;
+        } else if arg.starts_with('-') {
+            return Err(format!("unexpected flag '{arg}' ({usage})"));
+        } else if input.is_none() {
+            if arg.is_empty() {
+                return Err("input path must not be empty".to_owned());
+            }
+            input = Some(arg);
+            i += 1;
+        } else {
+            return Err(format!("unexpected positional argument '{arg}' ({usage})"));
+        }
+    }
+    let input = input.ok_or_else(|| usage.to_owned())?;
+    let out_path = match out_path {
+        Some(path) => path,
+        None => {
+            let stem = Path::new(input)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("cannot derive output stem from input path '{input}'"))?;
+            PathBuf::from(DEFAULT_MINIMODELS_DIR).join(format!("{stem}.vmfb"))
+        }
+    };
+    Ok(MinimodelCompileCliArgs {
+        input,
+        out_path,
+        backend,
+    })
+}
+
+fn minimodel_compile_cmd(mopts: MinimodelCompileCliArgs<'_>) -> Result<(), CliError> {
+    let input_path = Path::new(mopts.input);
+    if !input_path.is_file() {
+        return Err(CliError::Message(format!(
+            "minimodel-compile: input file not found: {}",
+            mopts.input
+        )));
+    }
+    if let Some(parent) = mopts.out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+        }
+    }
+
+    let py_snippet = "import sys; import iree.compiler.tools as t; t.compile_file(sys.argv[1], output_file=sys.argv[2], target_backends=[sys.argv[3]])";
+    let start = Instant::now();
+    let output = Command::new(DEFAULT_IREE_PYTHON)
+        .arg("-c")
+        .arg(py_snippet)
+        .arg(input_path)
+        .arg(&mopts.out_path)
+        .arg(mopts.backend)
+        .output()
+        .map_err(|e| format!("minimodel-compile: failed to invoke {DEFAULT_IREE_PYTHON}: {e}"))?;
+    let compile_ms = (start.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim()
+        } else {
+            stdout.trim()
+        };
+        return Err(CliError::Message(format!(
+            "minimodel-compile: IREE compilation failed ({}): {detail}",
+            output.status
+        )));
+    }
+
+    let bytes = fs::read(&mopts.out_path).map_err(|e| {
+        format!(
+            "minimodel-compile: failed to read output {}: {e}",
+            mopts.out_path.display()
+        )
+    })?;
+    let vmfb_bytes = bytes.len();
+    let blake3_hex = blake3::hash(&bytes).to_hex().to_string();
+    let receipt = serde_json::json!({
+        "ok": true,
+        "input": mopts.input,
+        "vmfb_path": mopts.out_path.to_string_lossy(),
+        "vmfb_bytes": vmfb_bytes,
+        "blake3": blake3_hex,
+        "compile_ms": compile_ms,
+        "target_backend": mopts.backend,
+    });
+    let json = serde_json::to_string(&receipt)
+        .map_err(|e| format!("failed to serialize minimodel-compile receipt: {e}"))?;
+    println!("{json}");
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RunRetKind {
     Unit,
@@ -1501,6 +1645,7 @@ fn print_usage() {
     eprintln!("  aion build <file.aion> -o <exe> [--verify] [--opt=O2|O3] [--march=<cpu>] [--esbmc-timeout-ms=N]");
     eprintln!("  aion build-mix <file.aim> (-o <exe> | --lib [--out-dir=<dir>]) [--verify] [--opt=O2|O3] [--march=<cpu>] [--esbmc-timeout-ms=N]");
     eprintln!("  aion run <file.aion> [--trace] [--march=<cpu>]");
+    eprintln!("  aion minimodel-compile <input.mlir> [--out=<model.vmfb>] [--backend=llvm-cpu]");
     eprintln!("  aion upgrade <file.aion> --to-epoch=<N> [--receipt]");
     eprintln!("  aion import-header <foo.h> --lib=<id> --semver=<range> [--effect=<cap>]...");
 }
@@ -1590,5 +1735,48 @@ fn demo.main()->rc:i32{
         assert!(boot.contains("flight_records"));
         assert!(boot.contains("arena_used"));
         assert!(boot.contains("exit_code"));
+    }
+
+    #[test]
+    fn parses_minimodel_compile_args_and_defaults() {
+        let defaults = args(&["models/linear_scale.mlir"]);
+        let parsed =
+            parse_minimodel_compile_args(&defaults).expect("parses default minimodel-compile args");
+        assert_eq!(parsed.input, "models/linear_scale.mlir");
+        assert_eq!(
+            parsed.out_path,
+            PathBuf::from("/opt/aion-build/minimodels/linear_scale.vmfb")
+        );
+        assert_eq!(parsed.backend, "llvm-cpu");
+
+        let explicit = args(&[
+            "dir/my model.mlir",
+            "--out=/tmp/custom dir/out.vmfb",
+            "--backend=vulkan-spirv",
+        ]);
+        let parsed_explicit =
+            parse_minimodel_compile_args(&explicit).expect("parses explicit --out and --backend");
+        assert_eq!(parsed_explicit.input, "dir/my model.mlir");
+        assert_eq!(parsed_explicit.out_path, PathBuf::from("/tmp/custom dir/out.vmfb"));
+        assert_eq!(parsed_explicit.backend, "vulkan-spirv");
+
+        let space_flags = args(&[
+            "a.mlir",
+            "--out",
+            "/tmp/b.vmfb",
+            "--backend",
+            "llvm-cpu",
+        ]);
+        let parsed_space =
+            parse_minimodel_compile_args(&space_flags).expect("parses space-separated flags");
+        assert_eq!(parsed_space.out_path, PathBuf::from("/tmp/b.vmfb"));
+        assert_eq!(parsed_space.backend, "llvm-cpu");
+
+        assert!(parse_minimodel_compile_args(&args(&[])).is_err());
+        assert!(parse_minimodel_compile_args(&args(&["--backend=llvm-cpu"])).is_err());
+        assert!(parse_minimodel_compile_args(&args(&["a.mlir", "--out="])).is_err());
+        assert!(parse_minimodel_compile_args(&args(&["a.mlir", "--backend="])).is_err());
+        assert!(parse_minimodel_compile_args(&args(&["a.mlir", "--bogus"])).is_err());
+        assert!(parse_minimodel_compile_args(&args(&["a.mlir", "b.mlir"])).is_err());
     }
 }
