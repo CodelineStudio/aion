@@ -1351,6 +1351,31 @@ impl Parser {
                     elem: Box::new(elem),
                 })
             }
+            "Vec" => {
+                self.expect(&TokenKind::Lt, "add_vec_lt")?;
+                let elem = self.parse_type(depth + 1)?;
+                if !is_scalar_type(&elem) {
+                    return Err(self.err(
+                        "INVALID_VEC_ELEM",
+                        "Vec element type must be a scalar type",
+                        "use_scalar_vec_elem",
+                    ));
+                }
+                self.expect(&TokenKind::Comma, "add_vec_comma")?;
+                let lanes = self.expect_u32()?;
+                if !is_valid_simd_lanes(lanes) {
+                    return Err(self.err(
+                        "INVALID_VEC_LANES",
+                        &format!("Vec lane count {lanes} must be one of 1,2,4,8,16,32,64"),
+                        "use_power_of_two_lanes_1_to_64",
+                    ));
+                }
+                self.expect(&TokenKind::Gt, "add_vec_gt")?;
+                Ok(Type::Vec {
+                    elem: Box::new(elem),
+                    lanes,
+                })
+            }
             _ => Ok(Type::Named(name)),
         }
     }
@@ -1709,6 +1734,115 @@ impl Parser {
                         args,
                         overflow,
                         rounding,
+                    }
+                } else if ident == "simd" && matches!(self.peek_ahead_kind(1), TokenKind::ColonColon)
+                {
+                    self.next(); // consume 'simd'
+                    self.next(); // consume '::'
+                    let op = self.expect_ident()?;
+                    let expected_arity = simd_op_arity(&op).ok_or_else(|| {
+                        self.err(
+                            "UNKNOWN_SIMD_OP",
+                            &format!("unknown simd op '{op}'"),
+                            "use_supported_simd_op",
+                        )
+                    })?;
+                    self.expect(&TokenKind::Lt, "add_simd_lt")?;
+                    let elem_type = self.parse_type(depth + 1)?;
+                    if !is_scalar_type(&elem_type) {
+                        return Err(self.err(
+                            "INVALID_VEC_ELEM",
+                            "simd element type must be a scalar type",
+                            "use_scalar_vec_elem",
+                        ));
+                    }
+                    self.expect(&TokenKind::Comma, "add_simd_comma")?;
+                    let lanes = self.expect_u32()?;
+                    if !is_valid_simd_lanes(lanes) {
+                        return Err(self.err(
+                            "INVALID_VEC_LANES",
+                            &format!("simd lane count {lanes} must be one of 1,2,4,8,16,32,64"),
+                            "use_power_of_two_lanes_1_to_64",
+                        ));
+                    }
+                    self.expect(&TokenKind::Gt, "add_simd_gt")?;
+                    let args = self.parse_arg_list(depth + 1)?;
+                    if args.len() != expected_arity {
+                        return Err(self.err(
+                            "SIMD_ARITY_MISMATCH",
+                            &format!(
+                                "simd::{op} expects {expected_arity} args, got {}",
+                                args.len()
+                            ),
+                            "fix_simd_arg_count",
+                        ));
+                    }
+                    let mut overflow = None;
+                    let mut rounding = None;
+                    if matches!(self.peek_kind(), TokenKind::LBracket) {
+                        self.next();
+                        if matches!(self.peek_kind(), TokenKind::RBracket) {
+                            return Err(self.err(
+                                "EMPTY_SIMD_ATTRS",
+                                "empty '[]' on simd op",
+                                "remove_empty_brackets",
+                            ));
+                        }
+                        loop {
+                            let key = self.expect_ident()?;
+                            self.expect(&TokenKind::Eq, "add_eq")?;
+                            let val = self.expect_ident()?;
+                            match key.as_str() {
+                                "rounding" => {
+                                    if rounding.is_some() {
+                                        return Err(self.err(
+                                            "DUPLICATE_KEY",
+                                            "duplicate 'rounding' attr",
+                                            "remove_duplicate_key",
+                                        ));
+                                    }
+                                    rounding = Some(val);
+                                }
+                                "overflow" => {
+                                    if overflow.is_some() {
+                                        return Err(self.err(
+                                            "DUPLICATE_KEY",
+                                            "duplicate 'overflow' attr",
+                                            "remove_duplicate_key",
+                                        ));
+                                    }
+                                    overflow = Some(val);
+                                }
+                                _ => {
+                                    return Err(self.err(
+                                        "UNKNOWN_SIMD_ATTR",
+                                        &format!("unknown simd attribute '{key}'"),
+                                        "use_rounding_or_overflow",
+                                    ));
+                                }
+                            }
+                            if matches!(self.peek_kind(), TokenKind::Comma) {
+                                self.next();
+                                if matches!(self.peek_kind(), TokenKind::RBracket) {
+                                    return Err(self.err(
+                                        "TRAILING_COMMA",
+                                        "trailing comma forbidden in simd brackets",
+                                        "remove_trailing_comma",
+                                    ));
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                        self.expect(&TokenKind::RBracket, "add_simd_rbracket")?;
+                    }
+                    Expr::SimdLaneOp {
+                        op,
+                        elem_type,
+                        lanes,
+                        args,
+                        rounding,
+                        overflow,
                     }
                 } else if ident == "Array" && matches!(self.peek_ahead_kind(1), TokenKind::Lt) {
                     self.next(); // consume 'Array'
@@ -2199,6 +2333,46 @@ fn is_int_type(ty: &Type) -> bool {
     )
 }
 
+fn is_scalar_type(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::U8
+            | Type::U16
+            | Type::U32
+            | Type::U64
+            | Type::I8
+            | Type::I16
+            | Type::I32
+            | Type::I64
+            | Type::F16
+            | Type::Bf16
+            | Type::F32
+            | Type::F64
+            | Type::Bool
+    )
+}
+
+fn is_valid_simd_lanes(lanes: u32) -> bool {
+    matches!(lanes, 1 | 2 | 4 | 8 | 16 | 32 | 64)
+}
+
+fn simd_op_arity(op: &str) -> Option<usize> {
+    match op {
+        "vsplat" | "vabs" | "vsqrt" | "vreduce_add" | "vreduce_max" | "vreduce_min" => Some(1),
+        "vload" | "vadd" | "vsub" | "vmul" | "vmin" | "vmax" => Some(2),
+        "vfma" | "vstore" => Some(3),
+        _ => None,
+    }
+}
+
+fn extract_slice_root(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Ref(name) => Some(name.as_str()),
+        Expr::SliceView { base, .. } => extract_slice_root(base),
+        _ => None,
+    }
+}
+
 fn check_not_reserved(name: &str, node_id: &str) -> Result<(), AionDiagnostic> {
     if name.starts_with("__") {
         Err(diag(
@@ -2214,7 +2388,7 @@ fn check_not_reserved(name: &str, node_id: &str) -> Result<(), AionDiagnostic> {
 
 fn contains_overflow_wrap(expr: &Expr) -> bool {
     match expr {
-        Expr::ScalarAlu { overflow, args, .. } => {
+        Expr::ScalarAlu { overflow, args, .. } | Expr::SimdLaneOp { overflow, args, .. } => {
             if overflow.as_deref() == Some("wrap") {
                 return true;
             }
@@ -2434,6 +2608,26 @@ impl<'a> FnValidator<'a> {
                 }
                 Ok(())
             }
+            Expr::SimdLaneOp { op, args, .. } => {
+                if op == "vstore" && !self.has_mem_arg_mut {
+                    if let Some(target) = args.first().and_then(extract_slice_root) {
+                        if self.param_names.contains(target)
+                            || self.slice_from_param.contains(target)
+                        {
+                            return Err(diag(
+                                "MEM_ARG_MUT_MISSING",
+                                self.node_id,
+                                serde_json::json!({"target": target}),
+                                "add_effects(mem.arg_mut)",
+                            ));
+                        }
+                    }
+                }
+                for a in args {
+                    self.check_expr(a, in_loop)?;
+                }
+                Ok(())
+            }
             Expr::SliceView {
                 base, offset, len, ..
             } => {
@@ -2467,12 +2661,9 @@ impl<'a> FnValidator<'a> {
                     ));
                 }
                 let derived_slice = match val.as_ref() {
-                    Expr::SliceView { base, .. } => match base.as_ref() {
-                        Expr::Ref(b) => {
-                            self.param_names.contains(b) || self.slice_from_param.contains(b)
-                        }
-                        _ => false,
-                    },
+                    Expr::SliceView { base, .. } => extract_slice_root(base).is_some_and(|b| {
+                        self.param_names.contains(b) || self.slice_from_param.contains(b)
+                    }),
                     _ => false,
                 };
                 self.scope.insert(name.clone());
@@ -2821,6 +3012,7 @@ fn definitely_returns(expr: &Expr) -> bool {
         | Expr::SliceView { .. }
         | Expr::IndexGet { .. }
         | Expr::ScalarAlu { .. } => true,
+        Expr::SimdLaneOp { op, .. } => op != "vstore",
     }
 }
 

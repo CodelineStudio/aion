@@ -60,6 +60,11 @@ fn cbor_type(ty: &Type) -> CborValue {
         ]),
         Type::Slice { elem } => CborValue::Array(vec![cbor_text("Slice"), cbor_type(elem)]),
         Type::SliceMut { elem } => CborValue::Array(vec![cbor_text("SliceMut"), cbor_type(elem)]),
+        Type::Vec { elem, lanes } => CborValue::Array(vec![
+            cbor_text("Vec"),
+            cbor_type(elem),
+            CborValue::UInt(u64::from(*lanes)),
+        ]),
     }
 }
 
@@ -229,6 +234,22 @@ fn cbor_expr(expr: &Expr) -> CborValue {
             CborValue::Array(args.iter().map(cbor_expr).collect()),
             cbor_opt_str(overflow),
             cbor_opt_str(rounding),
+        ]),
+        Expr::SimdLaneOp {
+            op,
+            elem_type,
+            lanes,
+            args,
+            rounding,
+            overflow,
+        } => CborValue::Array(vec![
+            cbor_text("Sv"),
+            cbor_text(op),
+            cbor_type(elem_type),
+            CborValue::UInt(u64::from(*lanes)),
+            CborValue::Array(args.iter().map(cbor_expr).collect()),
+            cbor_opt_str(rounding),
+            cbor_opt_str(overflow),
         ]),
         Expr::If {
             cond,
@@ -726,6 +747,31 @@ fn encode_expr_b2(expr: &Expr) -> serde_json::Value {
             }
             serde_json::Value::Object(m)
         }
+        Expr::SimdLaneOp {
+            op,
+            elem_type,
+            lanes,
+            args,
+            rounding,
+            overflow,
+        } => {
+            let mut m = serde_json::Map::new();
+            m.insert("k".to_string(), serde_json::json!("Sv"));
+            m.insert("op".to_string(), serde_json::json!(op));
+            m.insert("t".to_string(), serde_json::json!(type_to_string(elem_type)));
+            m.insert("l".to_string(), serde_json::json!(lanes));
+            m.insert(
+                "as".to_string(),
+                serde_json::Value::Array(args.iter().map(encode_expr_b2).collect()),
+            );
+            if let Some(rn) = rounding {
+                m.insert("rn".to_string(), serde_json::json!(rn));
+            }
+            if let Some(ov) = overflow {
+                m.insert("ov".to_string(), serde_json::json!(ov));
+            }
+            serde_json::Value::Object(m)
+        }
         Expr::If {
             cond,
             then_branch,
@@ -984,7 +1030,7 @@ fn collect_callees<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
             collect_callees(offset, out);
             collect_callees(len, out);
         }
-        Expr::ScalarAlu { args, .. } => {
+        Expr::ScalarAlu { args, .. } | Expr::SimdLaneOp { args, .. } => {
             for a in args {
                 collect_callees(a, out);
             }

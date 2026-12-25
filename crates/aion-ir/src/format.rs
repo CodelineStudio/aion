@@ -225,6 +225,13 @@ fn fmt_type(out: &mut String, ty: &Type) {
             fmt_type(out, elem);
             out.push('>');
         }
+        Type::Vec { elem, lanes } => {
+            out.push_str("Vec<");
+            fmt_type(out, elem);
+            out.push(',');
+            out.push_str(&lanes.to_string());
+            out.push('>');
+        }
     }
 }
 
@@ -417,6 +424,46 @@ fn fmt_expr(out: &mut String, expr: &Expr, indent: usize) {
             out.push_str(op);
             out.push('<');
             fmt_type(out, ty);
+            out.push_str(">(");
+            for (idx, a) in args.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                fmt_expr(out, a, indent);
+            }
+            out.push(')');
+            if rounding.is_some() || overflow.is_some() {
+                out.push('[');
+                let mut wrote = false;
+                if let Some(r) = rounding {
+                    out.push_str("rounding=");
+                    out.push_str(r);
+                    wrote = true;
+                }
+                if let Some(ov) = overflow {
+                    if wrote {
+                        out.push(',');
+                    }
+                    out.push_str("overflow=");
+                    out.push_str(ov);
+                }
+                out.push(']');
+            }
+        }
+        Expr::SimdLaneOp {
+            op,
+            elem_type,
+            lanes,
+            args,
+            rounding,
+            overflow,
+        } => {
+            out.push_str("simd::");
+            out.push_str(op);
+            out.push('<');
+            fmt_type(out, elem_type);
+            out.push(',');
+            out.push_str(&lanes.to_string());
             out.push_str(">(");
             for (idx, a) in args.iter().enumerate() {
                 if idx > 0 {

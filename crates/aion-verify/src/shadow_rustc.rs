@@ -205,7 +205,7 @@ fn type_is_copy(ty: &Type, copy_set: &BTreeSet<String>) -> bool {
         | Type::Bool
         | Type::Unit => true,
         Type::Named(id) => copy_set.contains(id),
-        Type::Array { elem, .. } => type_is_copy(elem, copy_set),
+        Type::Array { elem, .. } | Type::Vec { elem, .. } => type_is_copy(elem, copy_set),
         Type::Slice { .. } | Type::SliceMut { .. } => false,
     }
 }
@@ -213,7 +213,7 @@ fn type_is_copy(ty: &Type, copy_set: &BTreeSet<String>) -> bool {
 fn type_needs_lifetime(ty: &Type, copy_set: &BTreeSet<String>) -> bool {
     match ty {
         Type::Slice { .. } | Type::SliceMut { .. } => true,
-        Type::Array { elem, .. } => type_needs_lifetime(elem, copy_set),
+        Type::Array { elem, .. } | Type::Vec { elem, .. } => type_needs_lifetime(elem, copy_set),
         Type::Named(id) => !copy_set.contains(id),
         _ => false,
     }
@@ -591,6 +591,20 @@ fn emit_expr_with_override(
                 .collect();
             emit_scalar_alu(op, ty, &rendered, overflow.as_deref())
         }
+        Expr::SimdLaneOp {
+            op,
+            elem_type,
+            lanes,
+            args,
+            overflow,
+            ..
+        } => {
+            let rendered: Vec<String> = args
+                .iter()
+                .map(|a| emit_expr_with_override(a, lt, env, override_name, override_expr))
+                .collect();
+            emit_simd_lane_op(op, elem_type, *lanes, &rendered, overflow.as_deref())
+        }
         Expr::If {
             cond,
             then_branch,
@@ -870,6 +884,109 @@ fn emit_scalar_alu(op: &str, ty: &Type, a: &[String], overflow: Option<&str>) ->
     }
 }
 
+fn emit_simd_lane_op(
+    op: &str,
+    elem_type: &Type,
+    lanes: u32,
+    a: &[String],
+    overflow: Option<&str>,
+) -> String {
+    let rty = rust_type(elem_type, None);
+    let lane_ty = format!("[{rty}; {lanes}]");
+    match op {
+        "vsplat" if a.len() == 1 => format!("[{}; {lanes}]", a[0]),
+        "vload" if a.len() == 2 => format!(
+            "{{ let __idx = ({}) as usize; core::array::from_fn::<{rty}, {lanes}, _>(|__k| ({})[__idx + __k]) }}",
+            a[1], a[0]
+        ),
+        "vstore" if a.len() == 3 => format!(
+            "{{ let __dst: &mut [{rty}] = &mut *({}); let __idx = ({}) as usize; let __v: {lane_ty} = {}; for __k in 0..{lanes}usize {{ __dst[__idx + __k] = __v[__k]; }} }}",
+            a[0], a[1], a[2]
+        ),
+        "vadd" | "vsub" | "vmul" | "vmin" | "vmax" if a.len() == 2 => {
+            let scalar_op = match op {
+                "vadd" => "add",
+                "vsub" => "sub",
+                "vmul" => "mul",
+                "vmin" => "min",
+                _ => "max",
+            };
+            let elem_expr = emit_scalar_alu(
+                scalar_op,
+                elem_type,
+                &["__a[__k]".to_owned(), "__b[__k]".to_owned()],
+                overflow,
+            );
+            format!(
+                "{{ let __a: {lane_ty} = {}; let __b: {lane_ty} = {}; core::array::from_fn::<{rty}, {lanes}, _>(|__k| {elem_expr}) }}",
+                a[0], a[1]
+            )
+        }
+        "vfma" if a.len() == 3 => {
+            let elem_expr = emit_scalar_alu(
+                "fma",
+                elem_type,
+                &[
+                    "__a[__k]".to_owned(),
+                    "__b[__k]".to_owned(),
+                    "__c[__k]".to_owned(),
+                ],
+                overflow,
+            );
+            format!(
+                "{{ let __a: {lane_ty} = {}; let __b: {lane_ty} = {}; let __c: {lane_ty} = {}; core::array::from_fn::<{rty}, {lanes}, _>(|__k| {elem_expr}) }}",
+                a[0], a[1], a[2]
+            )
+        }
+        "vabs" if a.len() == 1 => {
+            let elem_expr = if matches!(
+                elem_type,
+                Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::F32 | Type::F64
+            ) {
+                "(__a[__k]).abs()".to_owned()
+            } else {
+                "__a[__k]".to_owned()
+            };
+            format!(
+                "{{ let __a: {lane_ty} = {}; core::array::from_fn::<{rty}, {lanes}, _>(|__k| {elem_expr}) }}",
+                a[0]
+            )
+        }
+        "vsqrt" if a.len() == 1 => {
+            let elem_expr = if matches!(elem_type, Type::F32 | Type::F64) {
+                "(__a[__k]).sqrt()".to_owned()
+            } else {
+                format!("((__a[__k] as f64).sqrt() as {rty})")
+            };
+            format!(
+                "{{ let __a: {lane_ty} = {}; core::array::from_fn::<{rty}, {lanes}, _>(|__k| {elem_expr}) }}",
+                a[0]
+            )
+        }
+        "vreduce_add" if a.len() == 1 => {
+            let add_expr = emit_scalar_alu(
+                "add",
+                elem_type,
+                &["__acc".to_owned(), "__a[__k]".to_owned()],
+                overflow,
+            );
+            format!(
+                "{{ let __a: {lane_ty} = {}; let mut __acc: {rty} = __a[0]; for __k in 1..{lanes}usize {{ __acc = {add_expr}; }} __acc }}",
+                a[0]
+            )
+        }
+        "vreduce_max" if a.len() == 1 => format!(
+            "{{ let __a: {lane_ty} = {}; let mut __acc: {rty} = __a[0]; for __k in 1..{lanes}usize {{ __acc = (__acc).max(__a[__k]); }} __acc }}",
+            a[0]
+        ),
+        "vreduce_min" if a.len() == 1 => format!(
+            "{{ let __a: {lane_ty} = {}; let mut __acc: {rty} = __a[0]; for __k in 1..{lanes}usize {{ __acc = (__acc).min(__a[__k]); }} __acc }}",
+            a[0]
+        ),
+        _ => "unimplemented!()".to_owned(),
+    }
+}
+
 fn is_int_type(ty: &Type) -> bool {
     matches!(
         ty,
@@ -925,6 +1042,7 @@ fn rust_type(ty: &Type, lt: Option<&str>) -> String {
         Type::Unit => "()".to_owned(),
         Type::Named(id) => mangle_type_name(id),
         Type::Array { elem, len } => format!("[{}; {len}]", rust_type(elem, lt)),
+        Type::Vec { elem, lanes } => format!("[{}; {lanes}]", rust_type(elem, lt)),
         Type::Slice { elem } => format!("&{lt_sp}[{}]", rust_type(elem, lt)),
         Type::SliceMut { elem } => format!("&{lt_sp}mut [{}]", rust_type(elem, lt)),
     }

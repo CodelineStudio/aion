@@ -213,6 +213,7 @@ fn expr_has_unsupported_esbmc(expr: &Expr) -> bool {
         Expr::ByteLit(_)
         | Expr::ArrayLit { .. }
         | Expr::SliceView { .. }
+        | Expr::SimdLaneOp { .. }
         | Expr::IndexGet { .. }
         | Expr::While { .. }
         | Expr::ForRange { .. } => true,
@@ -588,6 +589,7 @@ fn emit_c_expr(
         | Expr::ByteLit(_)
         | Expr::ArrayLit { .. }
         | Expr::SliceView { .. }
+        | Expr::SimdLaneOp { .. }
         | Expr::IndexGet { .. }
         | Expr::ForRange { .. }
         | Expr::While { .. } => None,
@@ -778,9 +780,12 @@ fn c_type(ty: &Type) -> Option<String> {
         Type::Bool => Some("bool".to_owned()),
         Type::Unit => Some("void".to_owned()),
         Type::Named(id) => Some(mangle_type_name(id)),
-        Type::F16 | Type::Bf16 | Type::Array { .. } | Type::Slice { .. } | Type::SliceMut { .. } => {
-            None
-        }
+        Type::F16
+        | Type::Bf16
+        | Type::Array { .. }
+        | Type::Slice { .. }
+        | Type::SliceMut { .. }
+        | Type::Vec { .. } => None,
     }
 }
 
@@ -840,24 +845,136 @@ fn mangle_var(name: &str) -> String {
     out
 }
 
-fn extract_counterexample(output: &str) -> serde_json::Value {
-    let mut lines = Vec::new();
+pub(crate) fn extract_counterexample(output: &str) -> serde_json::Value {
+    let mut prop: Option<String> = None;
+    let mut user_assigns: Vec<String> = Vec::new();
+    let mut internal_assigns: Vec<String> = Vec::new();
+    let mut saw_violated = false;
+
     for line in output.lines() {
         let trimmed = line.trim();
-        if trimmed.contains("Violated property")
-            || trimmed.contains("assignment")
-            || trimmed.contains("assertion")
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if is_esbmc_noise_line(&lower) {
+            continue;
+        }
+        if lower.starts_with("violated property") {
+            saw_violated = true;
+            continue;
+        }
+        if saw_violated && prop.is_none() {
+            if lower.starts_with("file ") {
+                continue;
+            }
+            prop = Some(truncate_chars(trimmed, 48));
+            saw_violated = false;
+            continue;
+        }
+        if prop.is_none()
+            && (lower.contains("arithmetic overflow")
+                || lower.contains("division by zero")
+                || lower.contains("array bounds")
+                || lower.contains("dereference failure")
+                || lower.starts_with("assertion "))
         {
-            let clipped: String = trimmed.chars().take(60).collect();
-            lines.push(clipped);
-            if lines.len() >= 2 {
-                break;
+            prop = Some(truncate_chars(trimmed, 48));
+            continue;
+        }
+        if let Some(assign) = parse_esbmc_assignment(trimmed) {
+            if assign.starts_with("__aion_") {
+                if internal_assigns.len() < 2 && !internal_assigns.contains(&assign) {
+                    internal_assigns.push(assign);
+                }
+            } else if user_assigns.len() < 2 && !user_assigns.contains(&assign) {
+                user_assigns.push(assign);
             }
         }
     }
-    if lines.is_empty() {
-        serde_json::json!({ "status": "verification_failed" })
+
+    let assigns = if !user_assigns.is_empty() {
+        user_assigns
     } else {
-        serde_json::json!({ "cex": lines.join(" | ") })
+        internal_assigns
+    };
+
+    let mut obj = serde_json::Map::new();
+    if let Some(p) = prop {
+        obj.insert("prop".to_owned(), serde_json::Value::String(p));
     }
+    if !assigns.is_empty() {
+        obj.insert(
+            "cex".to_owned(),
+            serde_json::Value::String(truncate_chars(&assigns.join(", "), 64)),
+        );
+    }
+    if obj.is_empty() {
+        return serde_json::json!({ "status": "verification_failed" });
+    }
+    let val = serde_json::Value::Object(obj);
+    if serde_json::to_string(&val).is_ok_and(|s| s.len() <= 250) {
+        return val;
+    }
+    serde_json::json!({ "status": "verification_failed" })
+}
+
+fn is_esbmc_noise_line(lower: &str) -> bool {
+    const NOISE_PREFIXES: &[&str] = &[
+        "symex completed",
+        "caching time",
+        "checking",
+        "parsing",
+        "converting",
+        "generating",
+        "size of program",
+        "slicing time",
+        "bmc",
+        "total time",
+        "building error trace",
+        "solving",
+        "running ",
+        "encoding ",
+        "satisfiability",
+        "unwinding loop",
+        "verification failed",
+        "verification successful",
+        "esbmc version",
+    ];
+    NOISE_PREFIXES.iter().any(|p| lower.starts_with(p))
+}
+
+fn parse_esbmc_assignment(trimmed: &str) -> Option<String> {
+    if trimmed.starts_with("file ")
+        || trimmed.starts_with("State ")
+        || trimmed.contains("==")
+        || trimmed.contains("!=")
+        || trimmed.contains("<=")
+        || trimmed.contains(">=")
+    {
+        return None;
+    }
+    let (lhs, rhs_full) = trimmed.split_once('=')?;
+    let lhs = lhs.trim();
+    if lhs.is_empty()
+        || !lhs
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+        || lhs.as_bytes()[0].is_ascii_digit()
+    {
+        return None;
+    }
+    let rhs = rhs_full
+        .split_once(" (")
+        .map(|(v, _)| v)
+        .unwrap_or(rhs_full)
+        .trim();
+    if rhs.is_empty() {
+        return None;
+    }
+    Some(truncate_chars(&format!("{lhs}={rhs}"), 40))
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
 }
