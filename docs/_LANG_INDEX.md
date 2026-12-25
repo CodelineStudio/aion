@@ -44,6 +44,8 @@
 | `#37` | 37 | `docs/specs/SPEC-DIFF-LIFT.md` | spec | minor | spec:green |
 | `#38` | 38 | `docs/specs/SPEC-PROJECTION-DIAG-MAP.md` | spec | minor | spec:green |
 | `#39` | 39 | `docs/specs/SPEC-AIB-LARGE-LUT.md` | spec | minor | spec:green |
+| `#40` | 40 | `docs/specs/SPEC-IDIOM-DB-SCHEMA.md` | spec | minor | pending |
+| `#41` | 41 | `docs/specs/SPEC-EFFECT-CAP-TAPE.md` | spec | minor | pending |
 
 ## Milestone Epics
 - `T01` (#1): [Epic] v0.1.0 — Canonical Graph Core, Dual C++23/Rust Emitter & Role-Isolated MCP
