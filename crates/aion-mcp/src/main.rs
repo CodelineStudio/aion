@@ -438,7 +438,13 @@ fn build_nodes(nodes: &[TopNode], bopts: BuildCliArgs<'_>) -> Result<PathBuf, Cl
     .map_err(CliError::Message)
 }
 
-fn compute_mix_lib_hash(nodes: &[TopNode]) -> String {
+fn compute_mix_lib_hash(
+    nodes: &[TopNode],
+    verify: bool,
+    opt_level: &str,
+    march: Option<&str>,
+    out_dir: &Path,
+) -> String {
     let mut rows: Vec<(String, String, String, String)> = nodes
         .iter()
         .map(|node| {
@@ -463,7 +469,13 @@ fn compute_mix_lib_hash(nodes: &[TopNode]) -> String {
         hasher.update(policy_hash.as_bytes());
         hasher.update(b"\n");
     }
-    hasher.update(b"lib-v1");
+    hasher.update(b"lib-v2\0");
+    hasher.update(if verify { b"verify=1\0" } else { b"verify=0\0" });
+    hasher.update(opt_level.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(march.unwrap_or("").as_bytes());
+    hasher.update(b"\0");
+    hasher.update(out_dir.to_string_lossy().as_bytes());
     hasher.finalize().to_hex().to_string()
 }
 
@@ -517,9 +529,10 @@ fn build_mix_lib(
     march: Option<String>,
     esbmc_timeout_ms: Option<u64>,
 ) -> Result<String, CliError> {
-    let digest = compute_mix_lib_hash(nodes);
+    let digest = compute_mix_lib_hash(nodes, verify, &opt_level, march.as_deref(), out_dir);
     let cache_name = sanitize_mix_cache_name(mix_name);
-    let hash_path = Path::new(DEFAULT_MIX_CACHE_DIR).join(format!("{cache_name}.hash"));
+    let dir_tag = &blake3::hash(out_dir.to_string_lossy().as_bytes()).to_hex()[..12];
+    let hash_path = Path::new(DEFAULT_MIX_CACHE_DIR).join(format!("{cache_name}.{dir_tag}.hash"));
     let manifest_path = out_dir.join("capsule_manifest.json");
 
     if manifest_path.is_file() {
@@ -527,11 +540,27 @@ fn build_mix_lib(
             if cached_hash.trim() == digest {
                 if let Ok(raw_manifest) = fs::read_to_string(&manifest_path) {
                     if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&raw_manifest) {
-                        if let Some(obj) = val.as_object_mut() {
-                            obj.insert("cache_hit".to_owned(), serde_json::Value::Bool(true));
+                        let all_exist = val
+                            .get("targets")
+                            .and_then(|t| t.as_array())
+                            .is_some_and(|arr| {
+                                !arr.is_empty()
+                                    && arr.iter().all(|item| {
+                                        item.get("so_path")
+                                            .and_then(|p| p.as_str())
+                                            .is_some_and(|p| Path::new(p).is_file())
+                                    })
+                            });
+                        if all_exist {
+                            if let Some(obj) = val.as_object_mut() {
+                                obj.insert("cache_hit".to_owned(), serde_json::Value::Bool(true));
+                            }
+                            return serde_json::to_string_pretty(&val).map_err(|e| {
+                                CliError::Message(format!(
+                                    "failed to serialize cached manifest: {e}"
+                                ))
+                            });
                         }
-                        return serde_json::to_string_pretty(&val)
-                            .map_err(|e| CliError::Message(format!("failed to serialize cached manifest: {e}")));
                     }
                 }
             }

@@ -35,6 +35,7 @@ struct CppCtx<'a> {
     tmp_counter: usize,
     div_u_vars: BTreeMap<String, u64>,
     proved_mul_vars: BTreeMap<String, u64>,
+    in_contract: bool,
 }
 
 impl<'a> CppCtx<'a> {
@@ -105,6 +106,7 @@ impl<'a> CppCtx<'a> {
             tmp_counter: 0,
             div_u_vars: BTreeMap::new(),
             proved_mul_vars: BTreeMap::new(),
+            in_contract: false,
         }
     }
 
@@ -1141,12 +1143,16 @@ fn emit_fn_node(
         }
     }
 
-    // Emit @requires checks according to tier.
+    // Emit @requires checks according to tier (keep bounds checks ON inside contracts!).
+    ctx.in_contract = true;
     for req in &f.requires {
         let req_cpp = emit_expr(ctx, &f.id, tier, req, &env)?;
         match tier {
             CodegenTier::Tier1SmtProved => {
-                if !req_cpp.contains("aion_rt::trap_") && !req_cpp.contains("aion_rt::index_") {
+                if !req_cpp.contains("aion_rt::trap_")
+                    && !req_cpp.contains("aion_rt::index_")
+                    && !req_cpp.contains("aion_rt::vload")
+                {
                     let _ = writeln!(out, "    [[assume({req_cpp})]];");
                 } else {
                     let _ = writeln!(out, "    // @tier1-proved requires (trap-helper elided)");
@@ -1157,6 +1163,7 @@ fn emit_fn_node(
             }
         }
     }
+    ctx.in_contract = false;
 
     if !is_unit {
         let ret_ty = cpp_type(&f.output.ty);
@@ -1182,11 +1189,15 @@ fn emit_fn_node(
             );
             ens_env.push((f.output.name.clone(), f.output.ty.clone()));
         }
+        ctx.in_contract = true;
         for ens in &f.ensures {
             let ens_cpp = emit_expr(ctx, &f.id, tier, ens, &ens_env)?;
             match tier {
                 CodegenTier::Tier1SmtProved => {
-                    if !ens_cpp.contains("aion_rt::trap_") && !ens_cpp.contains("aion_rt::index_") {
+                    if !ens_cpp.contains("aion_rt::trap_")
+                        && !ens_cpp.contains("aion_rt::index_")
+                        && !ens_cpp.contains("aion_rt::vload")
+                    {
                         let _ = writeln!(out, "    [[assume({ens_cpp})]];");
                     } else {
                         let _ = writeln!(out, "    // @tier1-proved ensures (trap-helper elided)");
@@ -1197,6 +1208,7 @@ fn emit_fn_node(
                 }
             }
         }
+        ctx.in_contract = false;
     }
 
     if !is_unit {
@@ -1274,7 +1286,7 @@ fn emit_stmt(
             let val_cpp = emit_expr(ctx, fn_id, tier, val, env)?;
             if let Some(idx_expr) = index {
                 let idx_cpp = emit_expr(ctx, fn_id, tier, idx_expr, env)?;
-                let check = !ctx.opts.bounds_proved_nodes.contains(fn_id);
+                let check = ctx.in_contract || !ctx.opts.bounds_proved_nodes.contains(fn_id);
                 let _ = writeln!(
                     out,
                     "{pad}aion_rt::index_set<{check}>({lhs}, static_cast<std::size_t>({idx_cpp}), {val_cpp});"
@@ -1995,7 +2007,7 @@ fn emit_expr(
         Expr::IndexGet { base, index, .. } => {
             let base_cpp = emit_expr(ctx, fn_id, tier, base, env)?;
             let idx_cpp = emit_expr(ctx, fn_id, tier, index, env)?;
-            let check = !ctx.opts.bounds_proved_nodes.contains(fn_id);
+            let check = ctx.in_contract || !ctx.opts.bounds_proved_nodes.contains(fn_id);
             Ok(format!(
                 "aion_rt::index_get<{check}>({base_cpp}, static_cast<std::size_t>({idx_cpp}))"
             ))
@@ -2015,7 +2027,7 @@ fn emit_expr(
             let val_cpp = emit_expr(ctx, fn_id, tier, val, env)?;
             let assign_stmt = if let Some(idx_expr) = index {
                 let idx_cpp = emit_expr(ctx, fn_id, tier, idx_expr, env)?;
-                let check = !ctx.opts.bounds_proved_nodes.contains(fn_id);
+                let check = ctx.in_contract || !ctx.opts.bounds_proved_nodes.contains(fn_id);
                 format!(
                     "aion_rt::index_set<{check}>({lhs}, static_cast<std::size_t>({idx_cpp}), {val_cpp});"
                 )
@@ -2603,7 +2615,7 @@ fn emit_simd_lane_op(
     };
 
     let elem_cpp = cpp_type(elem_type);
-    let check_bounds = !ctx.opts.bounds_proved_nodes.contains(fn_id);
+    let check_bounds = ctx.in_contract || !ctx.opts.bounds_proved_nodes.contains(fn_id);
 
     match op {
         "vsplat" => {
