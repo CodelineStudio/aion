@@ -11,6 +11,7 @@ use aion_ir::{
     AionDiagnostic, EnumDecl, Expr, ExternCppNode, FnNode, Pattern, ScalarLit, StructDecl,
     TopNode, Type, WHILE_FUEL_CAP,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::{
     CodegenOptions, CodegenTier, codegen_diag, contains_loop, int_bit_width, is_float_type,
@@ -529,6 +530,203 @@ pub fn build_native_executable_with_options(
     run_checked(&mut link_cmd, "clang++.link")?;
 
     Ok(out_exe.to_path_buf())
+}
+
+/// Metadata for one ISA-specialized shared-library capsule (`.so`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IsaDylibArtifact {
+    pub isa: String,
+    pub march: String,
+    pub so_path: String,
+    pub blake3: String,
+    pub size_bytes: u64,
+    pub compile_ms: u64,
+    pub mold_link_ms: u64,
+}
+
+/// Manifest describing a multi-ISA `isa-dylibs` capsule bundle gated once at startup.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IsaDylibManifest {
+    pub abi_version: u32,
+    pub source_name: String,
+    pub exported_fns: Vec<String>,
+    pub targets: Vec<IsaDylibArtifact>,
+}
+
+/// Build per-ISA shared-library capsules (`avx512`, `avx2`, `scalar`) with `-shared -fPIC`
+/// and `mold`, emitting `AionAbiV1` handshake symbols and timing each `mold` link step.
+pub fn build_isa_dylibs(
+    nodes: &[TopNode],
+    source_name: &str,
+    out_dir: &Path,
+    work_dir: &Path,
+    opts: &CodegenOptions,
+) -> Result<IsaDylibManifest, String> {
+    fs::create_dir_all(out_dir)
+        .map_err(|e| format!("failed to create out_dir {}: {e}", out_dir.display()))?;
+    fs::create_dir_all(work_dir)
+        .map_err(|e| format!("failed to create work_dir {}: {e}", work_dir.display()))?;
+
+    let mut base_cpp = emit_cpp23_with_options(nodes, source_name, opts)
+        .map_err(|diag| diag.to_json_capped())?;
+    if !base_cpp.contains("aion_rt_helpers.hpp") {
+        base_cpp = format!("#include \"aion_rt_helpers.hpp\"\n{base_cpp}");
+    }
+
+    let mut exported_fns = Vec::new();
+    let mut exports = String::from(
+        "\nextern \"C\" {\n\
+         std::uint32_t aion_capsule_abi_version() noexcept { return 0x00010000u; }\n\
+         const char* aion_capsule_isa_name() noexcept { return AION_CAPSULE_ISA; }\n",
+    );
+    for node in nodes {
+        if let TopNode::Fn(f) = node {
+            let can_export = f
+                .inputs
+                .iter()
+                .all(|p| !matches!(p.ty, Type::Vec { .. } | Type::Named(_)))
+                && !matches!(f.output.ty, Type::Vec { .. } | Type::Named(_));
+            if !can_export {
+                continue;
+            }
+            let fn_sym = mangle_fn_id(&f.id);
+            let exp_sym = format!("aion_cap_{}", fn_sym.trim_start_matches("aion_fn_"));
+            let mut params = Vec::new();
+            let mut call_args = Vec::new();
+            for p in &f.inputs {
+                let vn = mangle_var(&p.name);
+                match &p.ty {
+                    Type::Slice { elem } => {
+                        let et = cpp_type(elem);
+                        params.push(format!("const {et}* {vn}_ptr, std::uint64_t {vn}_len"));
+                        if elem.as_ref() == &Type::U8 {
+                            call_args.push(format!(
+                                "AionSliceU8{{{vn}_ptr, static_cast<std::size_t>({vn}_len)}}"
+                            ));
+                        } else {
+                            call_args.push(format!(
+                                "aion_rt::AionSlice<{et}>{{{vn}_ptr, static_cast<std::size_t>({vn}_len)}}"
+                            ));
+                        }
+                    }
+                    Type::SliceMut { elem } => {
+                        let et = cpp_type(elem);
+                        params.push(format!("{et}* {vn}_ptr, std::uint64_t {vn}_len"));
+                        if elem.as_ref() == &Type::U8 {
+                            call_args.push(format!(
+                                "AionSliceMutU8{{{vn}_ptr, static_cast<std::size_t>({vn}_len)}}"
+                            ));
+                        } else {
+                            call_args.push(format!(
+                                "aion_rt::AionSliceMut<{et}>{{{vn}_ptr, static_cast<std::size_t>({vn}_len)}}"
+                            ));
+                        }
+                    }
+                    other => {
+                        let ct = cpp_type(other);
+                        params.push(format!("{ct} {vn}"));
+                        call_args.push(vn);
+                    }
+                }
+            }
+            let ret_ct = cpp_type(&f.output.ty);
+            let param_str = params.join(", ");
+            let arg_str = call_args.join(", ");
+            if f.output.ty == Type::Unit {
+                let _ = writeln!(
+                    exports,
+                    "void {exp_sym}({param_str}) noexcept {{ {fn_sym}({arg_str}); }}"
+                );
+            } else {
+                let _ = writeln!(
+                    exports,
+                    "{ret_ct} {exp_sym}({param_str}) noexcept {{ return {fn_sym}({arg_str}); }}"
+                );
+            }
+            exported_fns.push(exp_sym);
+        }
+    }
+    exports.push_str("}  // extern \"C\"\n");
+    base_cpp.push_str(&exports);
+
+    let h_path = work_dir.join("aion_std_io.h");
+    let hpp_path = work_dir.join("aion_rt_helpers.hpp");
+    let cpp_path = work_dir.join("capsule.cpp");
+    fs::write(&h_path, RUNTIME_H_SOURCE)
+        .map_err(|e| format!("failed to write {}: {e}", h_path.display()))?;
+    fs::write(&hpp_path, RUNTIME_HELPERS_HPP_SOURCE)
+        .map_err(|e| format!("failed to write {}: {e}", hpp_path.display()))?;
+    fs::write(&cpp_path, &base_cpp)
+        .map_err(|e| format!("failed to write {}: {e}", cpp_path.display()))?;
+
+    let targets_spec = [
+        ("avx512", "znver4"),
+        ("avx2", "x86-64-v3"),
+        ("scalar", "x86-64"),
+    ];
+    let opt_flag = if opts.opt_level == "O3" { "-O3" } else { "-O2" };
+    let mut targets = Vec::with_capacity(targets_spec.len());
+
+    for (isa, march) in targets_spec {
+        let obj_path = work_dir.join(format!("capsule_{isa}.o"));
+        let so_path = out_dir.join(format!("libaion_cap_{isa}.so"));
+
+        let t_comp = std::time::Instant::now();
+        let mut comp = Command::new("clang++");
+        comp.arg("-std=c++23")
+            .arg(opt_flag)
+            .arg("-ffp-contract=off")
+            .arg("-fPIC")
+            .arg(format!("-march={march}"))
+            .arg(format!("-DAION_CAPSULE_ISA=\"{isa}\""))
+            .arg("-Wall")
+            .arg("-Wextra")
+            .arg("-Werror")
+            .arg("-I")
+            .arg(work_dir)
+            .arg("-c")
+            .arg(&cpp_path)
+            .arg("-o")
+            .arg(&obj_path);
+        run_checked(&mut comp, &format!("clang++.capsule.{isa}"))?;
+        let compile_ms = t_comp.elapsed().as_millis() as u64;
+
+        let t_link = std::time::Instant::now();
+        let mut link = Command::new("clang++");
+        link.arg("-shared")
+            .arg("-fuse-ld=mold")
+            .arg(&obj_path)
+            .arg("-o")
+            .arg(&so_path);
+        run_checked(&mut link, &format!("mold.capsule.{isa}"))?;
+        let mold_link_ms = t_link.elapsed().as_millis() as u64;
+
+        let bytes = fs::read(&so_path)
+            .map_err(|e| format!("failed to read {}: {e}", so_path.display()))?;
+        let digest = blake3::hash(&bytes).to_hex().to_string();
+        targets.push(IsaDylibArtifact {
+            isa: isa.to_owned(),
+            march: march.to_owned(),
+            so_path: so_path.to_string_lossy().to_string(),
+            blake3: digest,
+            size_bytes: bytes.len() as u64,
+            compile_ms,
+            mold_link_ms,
+        });
+    }
+
+    let manifest = IsaDylibManifest {
+        abi_version: 0x0001_0000,
+        source_name: source_name.to_owned(),
+        exported_fns,
+        targets,
+    };
+    let manifest_path = out_dir.join("capsule_manifest.json");
+    let json = serde_json::to_string_pretty(&manifest)
+        .map_err(|e| format!("failed to serialize capsule manifest: {e}"))?;
+    fs::write(&manifest_path, json)
+        .map_err(|e| format!("failed to write {}: {e}", manifest_path.display()))?;
+    Ok(manifest)
 }
 
 fn run_checked(cmd: &mut Command, label: &str) -> Result<(), String> {

@@ -10,7 +10,10 @@ use std::path::{Path, PathBuf};
 use aion_ir::{AionDiagnostic, Expr, TopNode, Type};
 use serde::{Deserialize, Serialize};
 
-pub use cpp::{build_native_executable_with_options, emit_cpp23_with_options};
+pub use cpp::{
+    IsaDylibArtifact, IsaDylibManifest, build_isa_dylibs, build_native_executable_with_options,
+    emit_cpp23_with_options,
+};
 pub use rust_emit::emit_rust;
 
 /// Codegen safety/optimization tier derived from `aion-verify` receipts.

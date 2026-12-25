@@ -128,6 +128,38 @@ fn run() -> Result<(), CliError> {
             println!("{json}");
             Ok(())
         }
+        "build-capsule" => {
+            let file = require_arg(
+                &args,
+                1,
+                "usage: aion build-capsule <file.aion> [--out-dir=/opt/aion-build/capsule]",
+            )?;
+            let mut out_dir = PathBuf::from("/opt/aion-build/capsule");
+            for arg in &args[2..] {
+                if let Some(val) = arg.strip_prefix("--out-dir=") {
+                    out_dir = PathBuf::from(val);
+                } else {
+                    return Err(CliError::Message(format!("unexpected flag '{arg}'")));
+                }
+            }
+            let nodes = load_module(file)?;
+            let opts = CodegenOptions {
+                opt_level: "O3".to_owned(),
+                default_tier: CodegenTier::Tier2FuzzSanitized,
+                ..CodegenOptions::default()
+            };
+            let manifest = aion_codegen_cpu::build_isa_dylibs(
+                &nodes,
+                file,
+                &out_dir,
+                &PathBuf::from("/opt/aion-build/capsule_work"),
+                &opts,
+            )?;
+            let json = serde_json::to_string_pretty(&manifest)
+                .map_err(|e| format!("failed to serialize manifest: {e}"))?;
+            println!("{json}");
+            Ok(())
+        }
         "schema" => {
             let schema = mcp::b2_obj_json_schema();
             let json = serde_json::to_string_pretty(&schema)
@@ -507,6 +539,7 @@ fn print_usage() {
     eprintln!("  aion schema");
     eprintln!("  aion mcp");
     eprintln!("  aion probe");
+    eprintln!("  aion build-capsule <file.aion> [--out-dir=/opt/aion-build/capsule]");
     eprintln!("  aion spirv-check <file.aion>");
     eprintln!("  aion view <file.aion> --lang=cpp23|rust|cuda|slang [--tier=1|2]");
     eprintln!("  aion gpu-check <file.aion> [--mem-cap-mb=1536]");
