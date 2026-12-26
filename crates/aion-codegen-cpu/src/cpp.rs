@@ -3024,6 +3024,233 @@ fn emit_elementwise_int_loop(
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IntReductionOp {
+    AddWrap,
+    Xor,
+    And,
+    Or,
+    MinU,
+    MaxU,
+    MinS,
+    MaxS,
+}
+
+struct IntReductionLoop<'a> {
+    acc_name: &'a str,
+    src_name: &'a str,
+    elem_ty: Type,
+    op: IntReductionOp,
+}
+
+fn is_int_reduction_type(ty: &Type) -> bool {
+    matches!(ty, Type::U8 | Type::U32 | Type::I32 | Type::U64)
+}
+
+fn match_int_reduction_loop<'a>(
+    var: &str,
+    ty: &Type,
+    step: Option<&Expr>,
+    body: &'a Expr,
+    env: &[(String, Type)],
+    mut_vars: &BTreeMap<String, bool>,
+) -> Option<IntReductionLoop<'a>> {
+    if !is_unsigned_int_type(ty) {
+        return None;
+    }
+    if let Some(step_expr) = step {
+        if uint_const_val(step_expr) != Some(1) {
+            return None;
+        }
+    }
+    let Expr::SetMut {
+        target: acc_name,
+        field: None,
+        index: None,
+        val,
+        body: set_body,
+    } = unwrap_single_seq(body)
+    else {
+        return None;
+    };
+    if !matches!(unwrap_single_seq(set_body), Expr::Unit) {
+        return None;
+    }
+    if acc_name == var {
+        return None;
+    }
+    if !mut_vars.get(acc_name.as_str()).copied().unwrap_or(false) {
+        return None;
+    }
+    let elem_ty = match env.iter().rev().find(|(n, _)| n == acc_name).map(|(_, t)| t)? {
+        t if is_int_reduction_type(t) => t.clone(),
+        _ => return None,
+    };
+    let Expr::ScalarAlu {
+        op,
+        ty: alu_ty,
+        args,
+        overflow,
+        rounding,
+    } = val.as_ref()
+    else {
+        return None;
+    };
+    if alu_ty != &elem_ty || args.len() != 2 || rounding.is_some() {
+        return None;
+    }
+    let red_op = match (op.as_str(), overflow.as_deref()) {
+        ("add", Some("wrap")) => IntReductionOp::AddWrap,
+        ("xor", None) => IntReductionOp::Xor,
+        ("and", None) => IntReductionOp::And,
+        ("or", None) => IntReductionOp::Or,
+        ("min_u", None) if is_unsigned_int_type(&elem_ty) => IntReductionOp::MinU,
+        ("max_u", None) if is_unsigned_int_type(&elem_ty) => IntReductionOp::MaxU,
+        ("min_s", None) if elem_ty == Type::I32 => IntReductionOp::MinS,
+        ("max_s", None) if elem_ty == Type::I32 => IntReductionOp::MaxS,
+        _ => return None,
+    };
+    let is_acc_ref = |e: &Expr| matches!(e, Expr::Ref(name) if name == acc_name);
+    let src_name = if is_acc_ref(&args[0]) {
+        match_int_index_get(&args[1], var, &elem_ty)?
+    } else if is_acc_ref(&args[1]) {
+        match_int_index_get(&args[0], var, &elem_ty)?
+    } else {
+        return None;
+    };
+    if src_name == var || src_name == acc_name.as_str() {
+        return None;
+    }
+    let Some((_, src_ty)) = env.iter().rev().find(|(n, _)| n == src_name) else {
+        return None;
+    };
+    if !is_int_slice_or_mut(src_ty, &elem_ty) {
+        return None;
+    }
+    Some(IntReductionLoop {
+        acc_name: acc_name.as_str(),
+        src_name,
+        elem_ty,
+        op: red_op,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_int_reduction_loop(
+    ctx: &mut CppCtx<'_>,
+    out: &mut String,
+    fn_id: &str,
+    tier: CodegenTier,
+    ty: &Type,
+    start: &Expr,
+    end: &Expr,
+    matched: &IntReductionLoop<'_>,
+    indent: usize,
+    env: &[(String, Type)],
+) -> Result<(), AionDiagnostic> {
+    ctx.needs_helpers = true;
+    let pad = "    ".repeat(indent);
+    let inner_pad = "    ".repeat(indent + 1);
+    let body_pad = "    ".repeat(indent + 2);
+    let loop_pad = "    ".repeat(indent + 3);
+    let ty_cpp = cpp_type(ty);
+    let t_cpp = cpp_type(&matched.elem_ty);
+    let u_equiv = unsigned_equiv_type(&matched.elem_ty);
+    let u_arith = unsigned_arith_type(&matched.elem_ty);
+    let acc_ty_cpp = if matched.op == IntReductionOp::AddWrap {
+        u_equiv
+    } else {
+        t_cpp.as_str()
+    };
+    let acc_cpp = mangle_var(matched.acc_name);
+    let src_cpp = mangle_var(matched.src_name);
+    let start_cpp = emit_expr(ctx, fn_id, tier, start, env)?;
+    let end_cpp = emit_expr(ctx, fn_id, tier, end, env)?;
+
+    let cid = ctx.tmp_counter;
+    ctx.tmp_counter += 1;
+    let st_v = format!("__aion_red_st_{cid}");
+    let en_v = format!("__aion_red_en_{cid}");
+    let en_sz_v = format!("__aion_red_en_sz_{cid}");
+    let acc_v = format!("__aion_red_acc_{cid}");
+    let i_v = format!("__aion_red_i_{cid}");
+    let el_v = format!("__aion_red_el_{cid}");
+
+    let wrap_to_acc = |expr_u: String| -> String {
+        if acc_ty_cpp == u_arith {
+            expr_u
+        } else {
+            format!("static_cast<{acc_ty_cpp}>({expr_u})")
+        }
+    };
+
+    let _ = writeln!(out, "{pad}{{");
+    let _ = writeln!(out, "{inner_pad}const {ty_cpp} {st_v} = {start_cpp};");
+    let _ = writeln!(out, "{inner_pad}const {ty_cpp} {en_v} = {end_cpp};");
+    let _ = writeln!(out, "{inner_pad}if ({st_v} < {en_v}) {{");
+    let _ = writeln!(
+        out,
+        "{body_pad}const std::size_t {en_sz_v} = static_cast<std::size_t>({en_v});"
+    );
+    let _ = writeln!(
+        out,
+        "{body_pad}if ({src_cpp}.ptr == nullptr || {en_sz_v} > {src_cpp}.len) {{ __builtin_trap(); }}"
+    );
+    let _ = writeln!(
+        out,
+        "{body_pad}{acc_ty_cpp} {acc_v} = static_cast<{acc_ty_cpp}>({acc_cpp});"
+    );
+    let _ = writeln!(out, "#if defined(__clang__)");
+    let _ = writeln!(out, "{body_pad}#pragma clang loop vectorize(enable)");
+    let _ = writeln!(out, "#endif");
+    let _ = writeln!(
+        out,
+        "{body_pad}for (std::size_t {i_v} = static_cast<std::size_t>({st_v}); {i_v} < {en_sz_v}; ++{i_v}) {{"
+    );
+    match matched.op {
+        IntReductionOp::AddWrap => {
+            let rhs = wrap_to_acc(format!(
+                "(static_cast<{u_arith}>({acc_v}) + static_cast<{u_arith}>({src_cpp}.ptr[{i_v}]))"
+            ));
+            let _ = writeln!(out, "{loop_pad}{acc_v} = {rhs};");
+        }
+        IntReductionOp::Xor | IntReductionOp::And | IntReductionOp::Or => {
+            let sym = match matched.op {
+                IntReductionOp::Xor => "^",
+                IntReductionOp::And => "&",
+                IntReductionOp::Or => "|",
+                _ => unreachable!(),
+            };
+            let rhs = wrap_to_acc(format!(
+                "(static_cast<{u_arith}>({acc_v}) {sym} static_cast<{u_arith}>({src_cpp}.ptr[{i_v}]))"
+            ));
+            let _ = writeln!(out, "{loop_pad}{acc_v} = {rhs};");
+        }
+        IntReductionOp::MinU | IntReductionOp::MinS => {
+            let _ = writeln!(out, "{loop_pad}const {t_cpp} {el_v} = {src_cpp}.ptr[{i_v}];");
+            let _ = writeln!(
+                out,
+                "{loop_pad}{acc_v} = static_cast<{t_cpp}>(({el_v} < {acc_v} ? {el_v} : {acc_v}));"
+            );
+        }
+        IntReductionOp::MaxU | IntReductionOp::MaxS => {
+            let _ = writeln!(out, "{loop_pad}const {t_cpp} {el_v} = {src_cpp}.ptr[{i_v}];");
+            let _ = writeln!(
+                out,
+                "{loop_pad}{acc_v} = static_cast<{t_cpp}>(({el_v} > {acc_v} ? {el_v} : {acc_v}));"
+            );
+        }
+    }
+    let _ = writeln!(out, "{body_pad}}}");
+    let _ = writeln!(
+        out,
+        "{body_pad}{acc_cpp} = static_cast<{t_cpp}>({acc_v});"
+    );
+    let _ = writeln!(out, "{inner_pad}}}");
+    let _ = writeln!(out, "{pad}}}");
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_for_range_stmt(
     ctx: &mut CppCtx<'_>,
@@ -3062,6 +3289,11 @@ fn emit_for_range_stmt(
     if let Some(ewi_loop) = match_elementwise_int_loop(var, ty, step, body, env, &ctx.mut_vars) {
         return emit_elementwise_int_loop(
             ctx, out, fn_id, tier, var, ty, start, end, &ewi_loop, indent, env,
+        );
+    }
+    if let Some(red_loop) = match_int_reduction_loop(var, ty, step, body, env, &ctx.mut_vars) {
+        return emit_int_reduction_loop(
+            ctx, out, fn_id, tier, ty, start, end, &red_loop, indent, env,
         );
     }
     let pad = "    ".repeat(indent);
@@ -5752,6 +5984,232 @@ mod tests {
             ));
             assert_eq!(cpp.matches("aion_rt::index_get<true>(").count(), 4);
             assert_eq!(cpp.matches("aion_rt::index_set<true>(").count(), 4);
+        }
+    }
+
+    #[test]
+    fn auto_vectorizes_int_reduction_loop() {
+        let slice_of = |t: Type| Type::Slice { elem: Box::new(t) };
+        let slice_mut_of = |t: Type| Type::SliceMut { elem: Box::new(t) };
+        let alu_int = |op: &str, ty: Type, args: Vec<Expr>, overflow: Option<&str>| Expr::ScalarAlu {
+            op: op.to_owned(),
+            ty,
+            args,
+            overflow: overflow.map(str::to_owned),
+            rounding: None,
+        };
+        let idx_int = |slice: &str, elem_type: Type| Expr::IndexGet {
+            base: Box::new(Expr::Ref(slice.to_owned())),
+            index: Box::new(Expr::Ref("i".to_owned())),
+            elem_type,
+        };
+        let reduce_fn = |id: &str,
+                         src_ty: Type,
+                         elem_ty: Type,
+                         init: ScalarLit,
+                         step: Option<Expr>,
+                         val: Expr| {
+            test_fn(
+                id,
+                vec![
+                    Param {
+                        name: "src".to_owned(),
+                        ty: src_ty,
+                    },
+                    Param {
+                        name: "n".to_owned(),
+                        ty: Type::U32,
+                    },
+                ],
+                elem_ty.clone(),
+                Expr::Let {
+                    name: "acc".to_owned(),
+                    is_mut: true,
+                    ty: elem_ty,
+                    val: Box::new(Expr::Lit(init)),
+                    body: Box::new(Expr::Seq {
+                        stmts: vec![Expr::ForRange {
+                            var: "i".to_owned(),
+                            ty: Type::U32,
+                            start: Box::new(Expr::Lit(ScalarLit::U32(0))),
+                            end: Box::new(Expr::Ref("n".to_owned())),
+                            step: step.map(Box::new),
+                            unroll: None,
+                            invariant: None,
+                            decreases: None,
+                            body: Box::new(Expr::SetMut {
+                                target: "acc".to_owned(),
+                                field: None,
+                                index: None,
+                                val: Box::new(val),
+                                body: Box::new(Expr::Unit),
+                            }),
+                        }],
+                        tail: Some(Box::new(Expr::Ref("acc".to_owned()))),
+                    }),
+                },
+            )
+        };
+
+        // 1. u32 wrapping sum.
+        let u32_sum_wrap = reduce_fn(
+            "red.u32_sum_wrap",
+            slice_of(Type::U32),
+            Type::U32,
+            ScalarLit::U32(0),
+            None,
+            alu_int(
+                "add",
+                Type::U32,
+                vec![Expr::Ref("acc".to_owned()), idx_int("src", Type::U32)],
+                Some("wrap"),
+            ),
+        );
+
+        // 2. i32 wrapping sum (commuted operands, literal-1 step, unsigned accumulator cast).
+        let i32_sum_wrap = reduce_fn(
+            "red.i32_sum_wrap",
+            slice_mut_of(Type::I32),
+            Type::I32,
+            ScalarLit::I32(0),
+            Some(Expr::Lit(ScalarLit::U32(1))),
+            alu_int(
+                "add",
+                Type::I32,
+                vec![idx_int("src", Type::I32), Expr::Ref("acc".to_owned())],
+                Some("wrap"),
+            ),
+        );
+
+        // 3. u32 xor fold.
+        let u32_xor_fold = reduce_fn(
+            "red.u32_xor_fold",
+            slice_of(Type::U32),
+            Type::U32,
+            ScalarLit::U32(0),
+            None,
+            alu_int(
+                "xor",
+                Type::U32,
+                vec![Expr::Ref("acc".to_owned()), idx_int("src", Type::U32)],
+                None,
+            ),
+        );
+
+        // 4. u32 max_u fold.
+        let u32_max_u_fold = reduce_fn(
+            "red.u32_max_u_fold",
+            slice_of(Type::U32),
+            Type::U32,
+            ScalarLit::U32(0),
+            None,
+            alu_int(
+                "max_u",
+                Type::U32,
+                vec![Expr::Ref("acc".to_owned()), idx_int("src", Type::U32)],
+                None,
+            ),
+        );
+
+        // 5. Reject overflow=trap.
+        let reject_trap = reduce_fn(
+            "red.reject_trap",
+            slice_of(Type::U32),
+            Type::U32,
+            ScalarLit::U32(0),
+            None,
+            alu_int(
+                "add",
+                Type::U32,
+                vec![Expr::Ref("acc".to_owned()), idx_int("src", Type::U32)],
+                Some("trap"),
+            ),
+        );
+
+        // 6. Reject overflow=sat.
+        let reject_sat = reduce_fn(
+            "red.reject_sat",
+            slice_of(Type::U32),
+            Type::U32,
+            ScalarLit::U32(0),
+            None,
+            alu_int(
+                "add",
+                Type::U32,
+                vec![Expr::Ref("acc".to_owned()), idx_int("src", Type::U32)],
+                Some("sat"),
+            ),
+        );
+
+        // 7. Reject sub.
+        let reject_sub = reduce_fn(
+            "red.reject_sub",
+            slice_of(Type::U32),
+            Type::U32,
+            ScalarLit::U32(0),
+            None,
+            alu_int(
+                "sub",
+                Type::U32,
+                vec![Expr::Ref("acc".to_owned()), idx_int("src", Type::U32)],
+                Some("wrap"),
+            ),
+        );
+
+        let nodes = vec![
+            u32_sum_wrap,
+            i32_sum_wrap,
+            u32_xor_fold,
+            u32_max_u_fold,
+            reject_trap,
+            reject_sat,
+            reject_sub,
+        ];
+        for tier in [CodegenTier::Tier1SmtProved, CodegenTier::Tier2FuzzSanitized] {
+            let cpp = emit_cpp23_with_options(
+                &nodes,
+                "red.aion",
+                &CodegenOptions {
+                    default_tier: tier,
+                    ..CodegenOptions::default()
+                },
+            )
+            .expect("emit succeeds");
+            assert_eq!(cpp.matches("#pragma clang loop vectorize(enable)").count(), 4);
+            assert!(cpp.contains(
+                "if (src.ptr == nullptr || __aion_red_en_sz_0 > src.len) { __builtin_trap(); }"
+            ));
+            assert!(cpp.contains(
+                "std::uint32_t __aion_red_acc_0 = static_cast<std::uint32_t>(acc);"
+            ));
+            assert!(cpp.contains(
+                "__aion_red_acc_0 = (static_cast<std::uint32_t>(__aion_red_acc_0) + static_cast<std::uint32_t>(src.ptr[__aion_red_i_0]));"
+            ));
+            assert!(cpp.contains("acc = static_cast<std::uint32_t>(__aion_red_acc_0);"));
+            assert!(cpp.contains(
+                "if (src.ptr == nullptr || __aion_red_en_sz_1 > src.len) { __builtin_trap(); }"
+            ));
+            assert!(cpp.contains(
+                "std::uint32_t __aion_red_acc_1 = static_cast<std::uint32_t>(acc);"
+            ));
+            assert!(cpp.contains(
+                "__aion_red_acc_1 = (static_cast<std::uint32_t>(__aion_red_acc_1) + static_cast<std::uint32_t>(src.ptr[__aion_red_i_1]));"
+            ));
+            assert!(cpp.contains("acc = static_cast<std::int32_t>(__aion_red_acc_1);"));
+            assert!(cpp.contains(
+                "if (src.ptr == nullptr || __aion_red_en_sz_2 > src.len) { __builtin_trap(); }"
+            ));
+            assert!(cpp.contains(
+                "__aion_red_acc_2 = (static_cast<std::uint32_t>(__aion_red_acc_2) ^ static_cast<std::uint32_t>(src.ptr[__aion_red_i_2]));"
+            ));
+            assert!(cpp.contains(
+                "if (src.ptr == nullptr || __aion_red_en_sz_3 > src.len) { __builtin_trap(); }"
+            ));
+            assert!(cpp.contains("const std::uint32_t __aion_red_el_3 = src.ptr[__aion_red_i_3];"));
+            assert!(cpp.contains(
+                "__aion_red_acc_3 = static_cast<std::uint32_t>((__aion_red_el_3 > __aion_red_acc_3 ? __aion_red_el_3 : __aion_red_acc_3));"
+            ));
+            assert_eq!(cpp.matches("aion_rt::index_get<true>(").count(), 3);
         }
     }
 }
