@@ -5,6 +5,12 @@ This project adheres to [Semantic Versioning](https://semver.org/) under the AIO
 
 ## [Unreleased]
 
+### Wave 19 — Auto `u32` Reduction SIMD, Rust Elementwise Slice-Hoisting & `aion run --route` (`4c91b0a`)
+- **Auto `u32` Wrapping Sum Reduction SIMD (`crates/aion-codegen-cpu/src/cpp.rs`, `519bc1b`, `#127`):** Lowered associative integer wrapping sum reduction loops to SIMD vectorization, reaching **`147.5 GB/s`** (**`1,777.1 ns`**, **`bit_exact=true`**).
+- **Safe Rust Elementwise Slice-Hoisting (`crates/aion-codegen-cpu/src/rust_emit.rs`, `3e31d24`, `#128`):** Added zero-`unsafe` Rust elementwise loop slice-hoisting across `f32 | u8 | u32 | i32`.
+- **`aion run --route` & Wave 18 Docs (`crates/aion-mcp/src/main.rs`, `396cf94`, `#129`):** Wired `--route` on `aion run` to print Roofline JSON to stderr (verified via `examples/hello_world.aion --trace --route`), synced docs through Wave 18 (`6fd7f8c`), and committed `tools/pipeline/phase_b_wave19_workflow.py` (`4c91b0a`); **`119 / 119` workspace tests PASS**, `0` warnings.
+- **Explicit Concurrency Law:** Ordinary scalar loops remain **strictly single-threaded by default** (no implicit OS thread spawning); multi-core parallelism is **explicit opt-in** (`aion_parallel_for`).
+
 ### Wave 18 — Auto Elementwise `u32` SIMD, Triple-Buffered `:ring-dma`, `aion_route_module` MCP & Regression Gates (`6fd7f8c`)
 - **Auto Elementwise Integer SIMD (`crates/aion-codegen-cpu/src/cpp.rs`, `4d87406`, `#122`):** Lowered pure scalar elementwise integer loops (`u8`/`u32`/`i32` wrapping/bitwise/shift) with a single dominating null+bounds check and `#pragma clang loop vectorize(enable)`: auto elementwise `u32` SIMD reached **`125.2 GB/s`** (**`bit_exact=true`**).
 - **Triple-Buffered `:ring-dma` (`crates/aion-runtime/src/ring_dma.rs`, `4eb26ed`, `#123`):** Added zero-`unsafe` fixed-depth `RingDma` staging state machine enforcing fenced `Free -> DiskDmaFilling -> AccelInFlight -> CpuReady -> Free` transitions and FIFO epoch draining.
