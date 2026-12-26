@@ -5,6 +5,12 @@ This project adheres to [Semantic Versioning](https://semver.org/) under the AIO
 
 ## [Unreleased]
 
+### Wave 18 — Auto Elementwise `u32` SIMD, Triple-Buffered `:ring-dma`, `aion_route_module` MCP & Regression Gates (`6fd7f8c`)
+- **Auto Elementwise Integer SIMD (`crates/aion-codegen-cpu/src/cpp.rs`, `4d87406`, `#122`):** Lowered pure scalar elementwise integer loops (`u8`/`u32`/`i32` wrapping/bitwise/shift) with a single dominating null+bounds check and `#pragma clang loop vectorize(enable)`: auto elementwise `u32` SIMD reached **`125.2 GB/s`** (**`bit_exact=true`**).
+- **Triple-Buffered `:ring-dma` (`crates/aion-runtime/src/ring_dma.rs`, `4eb26ed`, `#123`):** Added zero-`unsafe` fixed-depth `RingDma` staging state machine enforcing fenced `Free -> DiskDmaFilling -> AccelInFlight -> CpuReady -> Free` transitions and FIFO epoch draining.
+- **MCP `aion_route_module` & Wave 17 Docs (`crates/aion-mcp/src/mcp.rs`, `7d99123`, `#124`):** Exposed `aion_route_module` in `aion mcp` (**`9`** tools total) and synced docs through Wave 17 (`a37ca3f`).
+- **Post-Auto-Opt Regression Gates & Pipeline (`6fd7f8c`, `#125`):** Re-verified **`10,000 / 10,000`** ASTs + **`7,680 / 7,680`** bit-exact C++23 vs Rust 2024 evals and **`223 / 223`** seeded negative bugs (**JSON `≤ 248 B`**); committed `tools/pipeline/phase_b_wave18_workflow.py`; **`117 / 117` tests PASS**, zero warnings.
+
 ### Wave 17 — Strict Elementwise `f32` Auto-SIMD, Roofline `aion route` & Zstd+CRC32C Archive App (`a37ca3f`)
 - **Strict Elementwise `f32` Auto-SIMD (`crates/aion-codegen-cpu/src/cpp.rs`, `9dacda7`, `#117`):** Lowered pure scalar elementwise `f32` loops (`add|sub|mul|div|min|max|fma|abs|sqrt|neg`) with dominating bounds-check hoisting and `#pragma clang loop vectorize(enable)` strictly preserving IEEE-754 order even under `@fp(strict)`/Tier-2: `saxpy` **`121.8 GB/s`** (**`max_err=0.0`**).
 - **Deterministic Roofline Router & `aion route` CLI (`crates/aion-codegen-accel/src/roofline.rs`, `crates/aion-mcp/src/main.rs`, `43ea797`, `#118`):** Added static arithmetic-intensity + residency-aware CPU/GPU routing (`Threadripper 7960X` AVX-512 vs `RTX 5090 sm_120`, FFI pinned to `Scalar`, cold/saturated fallback) wired to `aion route <file.aion> [--bytes=<N>] [--residency=host|vram|cold] [--gpu-saturated]`.
