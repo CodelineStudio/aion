@@ -694,6 +694,13 @@ fn emit_stmt(
                     ctx, out, fn_id, tier, ty, start, end, &copy_loop, indent, env,
                 );
             }
+            if let Some(ew_loop) =
+                match_elementwise_loop(var, ty, step.as_deref(), body, env, mutated)
+            {
+                return emit_elementwise_loop(
+                    ctx, out, fn_id, tier, ty, start, end, &ew_loop, indent, env,
+                );
+            }
             let var_rs = mangle_var(var);
             let ty_rs = rs_type(ty, None);
             let start_rs = emit_expr(ctx, fn_id, tier, start, env)?;
@@ -2547,6 +2554,558 @@ fn emit_byte_copy_loop(
     Ok(())
 }
 
+struct ElementwiseLoop<'a> {
+    elem_ty: Type,
+    dst_name: &'a str,
+    rhs: &'a Expr,
+    distinct_srcs: Vec<&'a str>,
+    reads_dst: bool,
+}
+
+fn is_supported_elementwise_type(ty: &Type) -> bool {
+    matches!(ty, Type::F32 | Type::U8 | Type::U32 | Type::I32)
+}
+
+fn is_elem_type_slice_or_mut(ty: &Type, elem_ty: &Type) -> bool {
+    matches!(ty, Type::Slice { elem } | Type::SliceMut { elem } if elem.as_ref() == elem_ty)
+}
+
+fn elem_lit_matches(lit: &ScalarLit, elem_ty: &Type) -> bool {
+    matches!(
+        (lit, elem_ty),
+        (ScalarLit::F32Bits(_), Type::F32)
+            | (ScalarLit::U8(_), Type::U8)
+            | (ScalarLit::U32(_), Type::U32)
+            | (ScalarLit::I32(_), Type::I32)
+    )
+}
+
+fn elem_shift_const_val(expr: &Expr, elem_ty: &Type) -> Option<u32> {
+    let bits = int_bit_width(elem_ty);
+    let shift = match expr {
+        Expr::Lit(ScalarLit::U8(v)) => u64::from(*v),
+        Expr::Lit(ScalarLit::U16(v)) => u64::from(*v),
+        Expr::Lit(ScalarLit::U32(v)) => u64::from(*v),
+        Expr::Lit(ScalarLit::U64(v)) => *v,
+        Expr::Lit(ScalarLit::I8(v)) if *v >= 0 => *v as u64,
+        Expr::Lit(ScalarLit::I16(v)) if *v >= 0 => *v as u64,
+        Expr::Lit(ScalarLit::I32(v)) if *v >= 0 => *v as u64,
+        Expr::Lit(ScalarLit::I64(v)) if *v >= 0 => *v as u64,
+        _ => return None,
+    };
+    if shift < u64::from(bits) {
+        u32::try_from(shift).ok()
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_elementwise_expr<'a>(
+    expr: &'a Expr,
+    var: &str,
+    dst_name: &str,
+    elem_ty: &Type,
+    env: &[(String, Type)],
+    mutated: &BTreeSet<String>,
+    distinct_srcs: &mut Vec<&'a str>,
+    reads_dst: &mut bool,
+) -> bool {
+    match expr {
+        Expr::Lit(lit) => elem_lit_matches(lit, elem_ty),
+        Expr::Ref(name) => {
+            if name == var || name == dst_name || mutated.contains(name.as_str()) {
+                return false;
+            }
+            env.iter()
+                .rev()
+                .find(|(n, _)| n == name)
+                .is_some_and(|(_, t)| t == elem_ty)
+        }
+        Expr::IndexGet {
+            base,
+            index,
+            elem_type,
+        } => {
+            if elem_type != elem_ty {
+                return false;
+            }
+            let Expr::Ref(slice_name) = base.as_ref() else {
+                return false;
+            };
+            if !matches!(index.as_ref(), Expr::Ref(idx_var) if idx_var == var) {
+                return false;
+            }
+            if slice_name == var {
+                return false;
+            }
+            let Some((_, s_ty)) = env.iter().rev().find(|(n, _)| n == slice_name) else {
+                return false;
+            };
+            if !is_elem_type_slice_or_mut(s_ty, elem_ty) {
+                return false;
+            }
+            if slice_name == dst_name {
+                *reads_dst = true;
+            } else if !distinct_srcs.contains(&slice_name.as_str()) {
+                distinct_srcs.push(slice_name.as_str());
+            }
+            true
+        }
+        Expr::ScalarAlu {
+            op,
+            ty,
+            args,
+            overflow,
+            ..
+        } => {
+            if ty != elem_ty {
+                return false;
+            }
+            if *elem_ty == Type::F32 {
+                if overflow.is_some() {
+                    return false;
+                }
+                let expected_arity = match op.as_str() {
+                    "add" | "sub" | "mul" | "div" | "min" | "max" => 2,
+                    "fma" => 3,
+                    "abs" | "sqrt" | "neg" => 1,
+                    _ => return false,
+                };
+                if args.len() != expected_arity {
+                    return false;
+                }
+                args.iter().all(|a| {
+                    validate_elementwise_expr(
+                        a,
+                        var,
+                        dst_name,
+                        elem_ty,
+                        env,
+                        mutated,
+                        distinct_srcs,
+                        reads_dst,
+                    )
+                })
+            } else {
+                match op.as_str() {
+                    "add" | "sub" | "mul" => {
+                        args.len() == 2
+                            && overflow.as_deref() == Some("wrap")
+                            && args.iter().all(|a| {
+                                validate_elementwise_expr(
+                                    a,
+                                    var,
+                                    dst_name,
+                                    elem_ty,
+                                    env,
+                                    mutated,
+                                    distinct_srcs,
+                                    reads_dst,
+                                )
+                            })
+                    }
+                    "and" | "or" | "xor" => {
+                        args.len() == 2
+                            && overflow.is_none()
+                            && args.iter().all(|a| {
+                                validate_elementwise_expr(
+                                    a,
+                                    var,
+                                    dst_name,
+                                    elem_ty,
+                                    env,
+                                    mutated,
+                                    distinct_srcs,
+                                    reads_dst,
+                                )
+                            })
+                    }
+                    "shl" | "shr_u" => {
+                        args.len() == 2
+                            && overflow.is_none()
+                            && elem_shift_const_val(&args[1], elem_ty).is_some()
+                            && validate_elementwise_expr(
+                                &args[0],
+                                var,
+                                dst_name,
+                                elem_ty,
+                                env,
+                                mutated,
+                                distinct_srcs,
+                                reads_dst,
+                            )
+                    }
+                    _ => false,
+                }
+            }
+        }
+        _ => false,
+    }
+}
+
+fn match_elementwise_loop<'a>(
+    var: &str,
+    ty: &Type,
+    step: Option<&Expr>,
+    body: &'a Expr,
+    env: &[(String, Type)],
+    mutated: &BTreeSet<String>,
+) -> Option<ElementwiseLoop<'a>> {
+    if !is_unsigned_int_type(ty) {
+        return None;
+    }
+    if let Some(step_expr) = step {
+        if uint_const_val(step_expr) != Some(1) {
+            return None;
+        }
+    }
+    let Expr::SetMut {
+        target: dst_name,
+        field: None,
+        index: Some(dst_idx),
+        val: rhs,
+        body: set_body,
+    } = unwrap_single_seq(body)
+    else {
+        return None;
+    };
+    if !matches!(unwrap_single_seq(set_body), Expr::Unit) {
+        return None;
+    }
+    if dst_name == var {
+        return None;
+    }
+    if !matches!(dst_idx.as_ref(), Expr::Ref(idx_var) if idx_var == var) {
+        return None;
+    }
+    let dst_ty = env
+        .iter()
+        .rev()
+        .find(|(n, _)| n == dst_name)
+        .map(|(_, t)| t)?;
+    let Type::SliceMut { elem } = dst_ty else {
+        return None;
+    };
+    let elem_ty = elem.as_ref().clone();
+    if !is_supported_elementwise_type(&elem_ty) {
+        return None;
+    }
+    let mut distinct_srcs = Vec::new();
+    let mut reads_dst = false;
+    if !validate_elementwise_expr(
+        rhs.as_ref(),
+        var,
+        dst_name.as_str(),
+        &elem_ty,
+        env,
+        mutated,
+        &mut distinct_srcs,
+        &mut reads_dst,
+    ) {
+        return None;
+    }
+    Some(ElementwiseLoop {
+        elem_ty,
+        dst_name: dst_name.as_str(),
+        rhs: rhs.as_ref(),
+        distinct_srcs,
+        reads_dst,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_elementwise_expr(
+    expr: &Expr,
+    fn_id: &str,
+    elem_ty: &Type,
+    dst_name: &str,
+    cur_rs: &str,
+    distinct_srcs: &[&str],
+    src_rs_names: &[String],
+    idx_rs: &str,
+) -> Result<String, AionDiagnostic> {
+    match expr {
+        Expr::Lit(lit) => Ok(emit_scalar_lit(lit)),
+        Expr::Ref(name) => Ok(mangle_var(name)),
+        Expr::IndexGet { base, .. } => {
+            let Expr::Ref(slice_name) = base.as_ref() else {
+                return Err(codegen_diag(
+                    "E_CODEGEN_INTERNAL",
+                    fn_id,
+                    "expected validated elementwise slice load",
+                ));
+            };
+            if slice_name == dst_name {
+                Ok(cur_rs.to_owned())
+            } else if let Some(pos) = distinct_srcs.iter().position(|s| *s == slice_name.as_str()) {
+                Ok(format!("{}[{idx_rs}]", src_rs_names[pos]))
+            } else {
+                Err(codegen_diag(
+                    "E_CODEGEN_INTERNAL",
+                    fn_id,
+                    "expected validated elementwise source slice",
+                ))
+            }
+        }
+        Expr::ScalarAlu { op, args, .. } => {
+            if *elem_ty == Type::F32 {
+                match (op.as_str(), args.as_slice()) {
+                    ("add", [a, b]) => Ok(format!(
+                        "(({}) + ({}))",
+                        emit_elementwise_expr(
+                            a, fn_id, elem_ty, dst_name, cur_rs, distinct_srcs, src_rs_names,
+                            idx_rs,
+                        )?,
+                        emit_elementwise_expr(
+                            b, fn_id, elem_ty, dst_name, cur_rs, distinct_srcs, src_rs_names,
+                            idx_rs,
+                        )?
+                    )),
+                    ("sub", [a, b]) => Ok(format!(
+                        "(({}) - ({}))",
+                        emit_elementwise_expr(
+                            a, fn_id, elem_ty, dst_name, cur_rs, distinct_srcs, src_rs_names,
+                            idx_rs,
+                        )?,
+                        emit_elementwise_expr(
+                            b, fn_id, elem_ty, dst_name, cur_rs, distinct_srcs, src_rs_names,
+                            idx_rs,
+                        )?
+                    )),
+                    ("mul", [a, b]) => Ok(format!(
+                        "(({}) * ({}))",
+                        emit_elementwise_expr(
+                            a, fn_id, elem_ty, dst_name, cur_rs, distinct_srcs, src_rs_names,
+                            idx_rs,
+                        )?,
+                        emit_elementwise_expr(
+                            b, fn_id, elem_ty, dst_name, cur_rs, distinct_srcs, src_rs_names,
+                            idx_rs,
+                        )?
+                    )),
+                    ("div", [a, b]) => Ok(format!(
+                        "(({}) / ({}))",
+                        emit_elementwise_expr(
+                            a, fn_id, elem_ty, dst_name, cur_rs, distinct_srcs, src_rs_names,
+                            idx_rs,
+                        )?,
+                        emit_elementwise_expr(
+                            b, fn_id, elem_ty, dst_name, cur_rs, distinct_srcs, src_rs_names,
+                            idx_rs,
+                        )?
+                    )),
+                    ("min" | "max", [a, b]) => Ok(format!(
+                        "({}).{op}({})",
+                        emit_elementwise_expr(
+                            a, fn_id, elem_ty, dst_name, cur_rs, distinct_srcs, src_rs_names,
+                            idx_rs,
+                        )?,
+                        emit_elementwise_expr(
+                            b, fn_id, elem_ty, dst_name, cur_rs, distinct_srcs, src_rs_names,
+                            idx_rs,
+                        )?
+                    )),
+                    ("fma", [a, b, c]) => Ok(format!(
+                        "({}).mul_add({}, {})",
+                        emit_elementwise_expr(
+                            a, fn_id, elem_ty, dst_name, cur_rs, distinct_srcs, src_rs_names,
+                            idx_rs,
+                        )?,
+                        emit_elementwise_expr(
+                            b, fn_id, elem_ty, dst_name, cur_rs, distinct_srcs, src_rs_names,
+                            idx_rs,
+                        )?,
+                        emit_elementwise_expr(
+                            c, fn_id, elem_ty, dst_name, cur_rs, distinct_srcs, src_rs_names,
+                            idx_rs,
+                        )?
+                    )),
+                    ("abs" | "sqrt", [a]) => Ok(format!(
+                        "({}).{op}()",
+                        emit_elementwise_expr(
+                            a, fn_id, elem_ty, dst_name, cur_rs, distinct_srcs, src_rs_names,
+                            idx_rs,
+                        )?
+                    )),
+                    ("neg", [a]) => Ok(format!(
+                        "(-({}))",
+                        emit_elementwise_expr(
+                            a, fn_id, elem_ty, dst_name, cur_rs, distinct_srcs, src_rs_names,
+                            idx_rs,
+                        )?
+                    )),
+                    _ => Err(codegen_diag(
+                        "E_CODEGEN_INTERNAL",
+                        fn_id,
+                        "expected validated elementwise f32 op",
+                    )),
+                }
+            } else {
+                match (op.as_str(), args.as_slice()) {
+                    ("add" | "sub" | "mul", [a, b]) => Ok(format!(
+                        "({}).wrapping_{op}({})",
+                        emit_elementwise_expr(
+                            a, fn_id, elem_ty, dst_name, cur_rs, distinct_srcs, src_rs_names,
+                            idx_rs,
+                        )?,
+                        emit_elementwise_expr(
+                            b, fn_id, elem_ty, dst_name, cur_rs, distinct_srcs, src_rs_names,
+                            idx_rs,
+                        )?
+                    )),
+                    ("and" | "or" | "xor", [a, b]) => {
+                        let sym = match op.as_str() {
+                            "and" => "&",
+                            "or" => "|",
+                            _ => "^",
+                        };
+                        Ok(format!(
+                            "(({}) {sym} ({}))",
+                            emit_elementwise_expr(
+                                a, fn_id, elem_ty, dst_name, cur_rs, distinct_srcs, src_rs_names,
+                                idx_rs,
+                            )?,
+                            emit_elementwise_expr(
+                                b, fn_id, elem_ty, dst_name, cur_rs, distinct_srcs, src_rs_names,
+                                idx_rs,
+                            )?
+                        ))
+                    }
+                    ("shl", [a, b]) => {
+                        let Some(shift) = elem_shift_const_val(b, elem_ty) else {
+                            return Err(codegen_diag(
+                                "E_CODEGEN_INTERNAL",
+                                fn_id,
+                                "expected validated constant integer shift",
+                            ));
+                        };
+                        let lhs = emit_elementwise_expr(
+                            a, fn_id, elem_ty, dst_name, cur_rs, distinct_srcs, src_rs_names,
+                            idx_rs,
+                        )?;
+                        Ok(format!("({lhs}).wrapping_shl({shift}u32)"))
+                    }
+                    ("shr_u", [a, b]) => {
+                        let Some(shift) = elem_shift_const_val(b, elem_ty) else {
+                            return Err(codegen_diag(
+                                "E_CODEGEN_INTERNAL",
+                                fn_id,
+                                "expected validated constant integer shift",
+                            ));
+                        };
+                        let lhs = emit_elementwise_expr(
+                            a, fn_id, elem_ty, dst_name, cur_rs, distinct_srcs, src_rs_names,
+                            idx_rs,
+                        )?;
+                        if *elem_ty == Type::I32 {
+                            Ok(format!("((({lhs}) as u32).wrapping_shr({shift}u32) as i32)"))
+                        } else {
+                            Ok(format!("({lhs}).wrapping_shr({shift}u32)"))
+                        }
+                    }
+                    _ => Err(codegen_diag(
+                        "E_CODEGEN_INTERNAL",
+                        fn_id,
+                        "expected validated elementwise int op",
+                    )),
+                }
+            }
+        }
+        _ => Err(codegen_diag(
+            "E_CODEGEN_INTERNAL",
+            fn_id,
+            "expected validated elementwise expr",
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_elementwise_loop(
+    ctx: &mut RsCtx<'_>,
+    out: &mut String,
+    fn_id: &str,
+    tier: CodegenTier,
+    ty: &Type,
+    start: &Expr,
+    end: &Expr,
+    matched: &ElementwiseLoop<'_>,
+    indent: usize,
+    env: &[(String, Type)],
+) -> Result<(), AionDiagnostic> {
+    let pad = "    ".repeat(indent);
+    let inner_pad = "    ".repeat(indent + 1);
+    let body_pad = "    ".repeat(indent + 2);
+    let loop_pad = "    ".repeat(indent + 3);
+    let ty_rs = rs_type(ty, None);
+    let dst_rs = mangle_var(matched.dst_name);
+    let start_rs = emit_expr(ctx, fn_id, tier, start, env)?;
+    let end_rs = emit_expr(ctx, fn_id, tier, end, env)?;
+
+    let cid = ctx.tmp_counter;
+    ctx.tmp_counter += 1;
+    let st_v = format!("__aion_ew_st_{cid}");
+    let en_v = format!("__aion_ew_en_{cid}");
+    let s_v = format!("__aion_ew_s_{cid}");
+    let e_v = format!("__aion_ew_e_{cid}");
+    let n_v = format!("__aion_ew_n_{cid}");
+    let dst_v = format!("__aion_ew_dst_{cid}");
+    let i_v = format!("__aion_ew_i_{cid}");
+    let cur_v = format!("__aion_ew_cur_{cid}");
+
+    let src_rs_names: Vec<String> = matched
+        .distinct_srcs
+        .iter()
+        .enumerate()
+        .map(|(k, _)| format!("__aion_ew_s{k}_{cid}"))
+        .collect();
+
+    let rhs_rs = emit_elementwise_expr(
+        matched.rhs,
+        fn_id,
+        &matched.elem_ty,
+        matched.dst_name,
+        &cur_v,
+        &matched.distinct_srcs,
+        &src_rs_names,
+        &i_v,
+    )?;
+
+    let _ = writeln!(out, "{pad}{{");
+    let _ = writeln!(
+        out,
+        "{inner_pad}let {st_v}: {ty_rs} = ({start_rs}) as {ty_rs};"
+    );
+    let _ = writeln!(
+        out,
+        "{inner_pad}let {en_v}: {ty_rs} = ({end_rs}) as {ty_rs};"
+    );
+    let _ = writeln!(out, "{inner_pad}if {st_v} < {en_v} {{");
+    let _ = writeln!(
+        out,
+        "{body_pad}let {s_v}: usize = usize::try_from({st_v}).expect(\"elementwise start overflow\");"
+    );
+    let _ = writeln!(
+        out,
+        "{body_pad}let {e_v}: usize = usize::try_from({en_v}).expect(\"elementwise end overflow\");"
+    );
+    let _ = writeln!(out, "{body_pad}let {n_v}: usize = {e_v} - {s_v};");
+    for (src_name, src_v) in matched.distinct_srcs.iter().zip(src_rs_names.iter()) {
+        let src_rs = mangle_var(src_name);
+        let _ = writeln!(out, "{body_pad}let {src_v} = &{src_rs}[{s_v}..{e_v}];");
+    }
+    let _ = writeln!(out, "{body_pad}let {dst_v} = &mut {dst_rs}[{s_v}..{e_v}];");
+    let _ = writeln!(out, "{body_pad}for {i_v} in 0..{n_v} {{");
+    if matched.reads_dst {
+        let _ = writeln!(out, "{loop_pad}let {cur_v} = {dst_v}[{i_v}];");
+    }
+    let _ = writeln!(out, "{loop_pad}{dst_v}[{i_v}] = {rhs_rs};");
+    let _ = writeln!(out, "{body_pad}}}");
+    let _ = writeln!(out, "{inner_pad}}}");
+    let _ = writeln!(out, "{pad}}}");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2959,5 +3518,596 @@ mod tests {
             rs.matches("for i in (0u32 as u32)..(n as u32) {").count(),
             3
         );
+    }
+
+    #[test]
+    fn rust_hoists_elementwise_f32_and_int_loops() {
+        let f32_slice = Type::Slice {
+            elem: Box::new(Type::F32),
+        };
+        let f32_slice_mut = Type::SliceMut {
+            elem: Box::new(Type::F32),
+        };
+        let u32_slice = Type::Slice {
+            elem: Box::new(Type::U32),
+        };
+        let u32_slice_mut = Type::SliceMut {
+            elem: Box::new(Type::U32),
+        };
+        let i32_slice_mut = Type::SliceMut {
+            elem: Box::new(Type::I32),
+        };
+        let u8_slice = Type::Slice {
+            elem: Box::new(Type::U8),
+        };
+        let u8_slice_mut = Type::SliceMut {
+            elem: Box::new(Type::U8),
+        };
+        let alu = |op: &str, ty: Type, args: Vec<Expr>, overflow: Option<&str>| Expr::ScalarAlu {
+            op: op.to_owned(),
+            ty,
+            args,
+            overflow: overflow.map(str::to_owned),
+            rounding: None,
+        };
+        let idx = |base: &str, elem_type: Type, index: Expr| Expr::IndexGet {
+            base: Box::new(Expr::Ref(base.to_owned())),
+            index: Box::new(index),
+            elem_type,
+        };
+        let for_set = |start: Expr, end: Expr, step: Option<Expr>, dst: &str, rhs: Expr| {
+            Expr::ForRange {
+                var: "i".to_owned(),
+                ty: Type::U32,
+                start: Box::new(start),
+                end: Box::new(end),
+                step: step.map(Box::new),
+                unroll: None,
+                invariant: None,
+                decreases: None,
+                body: Box::new(Expr::SetMut {
+                    target: dst.to_owned(),
+                    field: None,
+                    index: Some(Box::new(Expr::Ref("i".to_owned()))),
+                    val: Box::new(rhs),
+                    body: Box::new(Expr::Unit),
+                }),
+            }
+        };
+
+        // 0. Distinct f32 slices with duplicate x[i] and y[i] refs (deduplicated).
+        let f32_distinct = test_fn(
+            "elem.f32_distinct",
+            vec![
+                Param {
+                    name: "x".to_owned(),
+                    ty: f32_slice.clone(),
+                },
+                Param {
+                    name: "y".to_owned(),
+                    ty: f32_slice.clone(),
+                },
+                Param {
+                    name: "out".to_owned(),
+                    ty: f32_slice_mut.clone(),
+                },
+                Param {
+                    name: "st".to_owned(),
+                    ty: Type::U32,
+                },
+                Param {
+                    name: "en".to_owned(),
+                    ty: Type::U32,
+                },
+            ],
+            Type::Unit,
+            for_set(
+                Expr::Ref("st".to_owned()),
+                Expr::Ref("en".to_owned()),
+                None,
+                "out",
+                alu(
+                    "div",
+                    Type::F32,
+                    vec![
+                        alu(
+                            "fma",
+                            Type::F32,
+                            vec![
+                                idx("x", Type::F32, Expr::Ref("i".to_owned())),
+                                idx("y", Type::F32, Expr::Ref("i".to_owned())),
+                                alu(
+                                    "abs",
+                                    Type::F32,
+                                    vec![idx("x", Type::F32, Expr::Ref("i".to_owned()))],
+                                    None,
+                                ),
+                            ],
+                            None,
+                        ),
+                        alu(
+                            "sqrt",
+                            Type::F32,
+                            vec![alu(
+                                "max",
+                                Type::F32,
+                                vec![
+                                    idx("y", Type::F32, Expr::Ref("i".to_owned())),
+                                    Expr::Lit(ScalarLit::F32Bits(1.0f32.to_bits())),
+                                ],
+                                None,
+                            )],
+                            None,
+                        ),
+                    ],
+                    None,
+                ),
+            ),
+        );
+
+        // 1. In-place f32 loop reading dst[i] twice + distinct x[i] + immutable scalar scale.
+        let f32_inplace = test_fn(
+            "elem.f32_inplace",
+            vec![
+                Param {
+                    name: "dst".to_owned(),
+                    ty: f32_slice_mut.clone(),
+                },
+                Param {
+                    name: "x".to_owned(),
+                    ty: f32_slice.clone(),
+                },
+                Param {
+                    name: "scale".to_owned(),
+                    ty: Type::F32,
+                },
+                Param {
+                    name: "n".to_owned(),
+                    ty: Type::U32,
+                },
+            ],
+            Type::Unit,
+            for_set(
+                Expr::Lit(ScalarLit::U32(0)),
+                Expr::Ref("n".to_owned()),
+                None,
+                "dst",
+                alu(
+                    "mul",
+                    Type::F32,
+                    vec![
+                        alu(
+                            "min",
+                            Type::F32,
+                            vec![
+                                alu(
+                                    "add",
+                                    Type::F32,
+                                    vec![
+                                        idx("dst", Type::F32, Expr::Ref("i".to_owned())),
+                                        alu(
+                                            "neg",
+                                            Type::F32,
+                                            vec![idx("x", Type::F32, Expr::Ref("i".to_owned()))],
+                                            None,
+                                        ),
+                                    ],
+                                    None,
+                                ),
+                                Expr::Ref("scale".to_owned()),
+                            ],
+                            None,
+                        ),
+                        alu(
+                            "sub",
+                            Type::F32,
+                            vec![
+                                idx("dst", Type::F32, Expr::Ref("i".to_owned())),
+                                Expr::Lit(ScalarLit::F32Bits(1.0f32.to_bits())),
+                            ],
+                            None,
+                        ),
+                    ],
+                    None,
+                ),
+            ),
+        );
+
+        // 2. u32 wrapping arithmetic + bitwise + constant shifts with step = 1 and duplicate refs.
+        let u32_wrap = test_fn(
+            "elem.u32_wrap",
+            vec![
+                Param {
+                    name: "a".to_owned(),
+                    ty: u32_slice.clone(),
+                },
+                Param {
+                    name: "b".to_owned(),
+                    ty: u32_slice.clone(),
+                },
+                Param {
+                    name: "out".to_owned(),
+                    ty: u32_slice_mut.clone(),
+                },
+                Param {
+                    name: "n".to_owned(),
+                    ty: Type::U32,
+                },
+            ],
+            Type::Unit,
+            for_set(
+                Expr::Lit(ScalarLit::U32(0)),
+                Expr::Ref("n".to_owned()),
+                Some(Expr::Lit(ScalarLit::U32(1))),
+                "out",
+                alu(
+                    "xor",
+                    Type::U32,
+                    vec![
+                        alu(
+                            "add",
+                            Type::U32,
+                            vec![
+                                idx("a", Type::U32, Expr::Ref("i".to_owned())),
+                                alu(
+                                    "mul",
+                                    Type::U32,
+                                    vec![
+                                        idx("b", Type::U32, Expr::Ref("i".to_owned())),
+                                        Expr::Lit(ScalarLit::U32(3)),
+                                    ],
+                                    Some("wrap"),
+                                ),
+                            ],
+                            Some("wrap"),
+                        ),
+                        alu(
+                            "or",
+                            Type::U32,
+                            vec![
+                                alu(
+                                    "shl",
+                                    Type::U32,
+                                    vec![
+                                        idx("a", Type::U32, Expr::Ref("i".to_owned())),
+                                        Expr::Lit(ScalarLit::U32(5)),
+                                    ],
+                                    None,
+                                ),
+                                alu(
+                                    "shr_u",
+                                    Type::U32,
+                                    vec![
+                                        idx("b", Type::U32, Expr::Ref("i".to_owned())),
+                                        Expr::Lit(ScalarLit::U32(2)),
+                                    ],
+                                    None,
+                                ),
+                            ],
+                            None,
+                        ),
+                    ],
+                    None,
+                ),
+            ),
+        );
+
+        // 3. In-place i32 logical right shift (shr_u) + and + wrapping_sub.
+        let i32_inplace = test_fn(
+            "elem.i32_inplace",
+            vec![
+                Param {
+                    name: "buf".to_owned(),
+                    ty: i32_slice_mut,
+                },
+                Param {
+                    name: "mask".to_owned(),
+                    ty: Type::I32,
+                },
+                Param {
+                    name: "n".to_owned(),
+                    ty: Type::U32,
+                },
+            ],
+            Type::Unit,
+            for_set(
+                Expr::Lit(ScalarLit::U32(0)),
+                Expr::Ref("n".to_owned()),
+                None,
+                "buf",
+                alu(
+                    "sub",
+                    Type::I32,
+                    vec![
+                        alu(
+                            "and",
+                            Type::I32,
+                            vec![
+                                alu(
+                                    "shr_u",
+                                    Type::I32,
+                                    vec![
+                                        idx("buf", Type::I32, Expr::Ref("i".to_owned())),
+                                        Expr::Lit(ScalarLit::U32(4)),
+                                    ],
+                                    None,
+                                ),
+                                Expr::Ref("mask".to_owned()),
+                            ],
+                            None,
+                        ),
+                        Expr::Lit(ScalarLit::I32(1)),
+                    ],
+                    Some("wrap"),
+                ),
+            ),
+        );
+
+        // 4. u8 wrapping_add + xor (distinct from byte-copy loop).
+        let u8_wrap = test_fn(
+            "elem.u8_wrap",
+            vec![
+                Param {
+                    name: "src".to_owned(),
+                    ty: u8_slice,
+                },
+                Param {
+                    name: "dst".to_owned(),
+                    ty: u8_slice_mut,
+                },
+                Param {
+                    name: "key".to_owned(),
+                    ty: Type::U8,
+                },
+                Param {
+                    name: "n".to_owned(),
+                    ty: Type::U32,
+                },
+            ],
+            Type::Unit,
+            for_set(
+                Expr::Lit(ScalarLit::U32(0)),
+                Expr::Ref("n".to_owned()),
+                None,
+                "dst",
+                alu(
+                    "xor",
+                    Type::U8,
+                    vec![
+                        alu(
+                            "add",
+                            Type::U8,
+                            vec![
+                                idx("src", Type::U8, Expr::Ref("i".to_owned())),
+                                Expr::Lit(ScalarLit::U8(7)),
+                            ],
+                            Some("wrap"),
+                        ),
+                        Expr::Ref("key".to_owned()),
+                    ],
+                    None,
+                ),
+            ),
+        );
+
+        // 5. Negative: overflow=trap must NOT be hoisted.
+        let trap_skip = test_fn(
+            "elem.trap_skip",
+            vec![
+                Param {
+                    name: "a".to_owned(),
+                    ty: u32_slice.clone(),
+                },
+                Param {
+                    name: "out".to_owned(),
+                    ty: u32_slice_mut.clone(),
+                },
+                Param {
+                    name: "n".to_owned(),
+                    ty: Type::U32,
+                },
+            ],
+            Type::Unit,
+            for_set(
+                Expr::Lit(ScalarLit::U32(0)),
+                Expr::Ref("n".to_owned()),
+                None,
+                "out",
+                alu(
+                    "add",
+                    Type::U32,
+                    vec![
+                        idx("a", Type::U32, Expr::Ref("i".to_owned())),
+                        Expr::Lit(ScalarLit::U32(1)),
+                    ],
+                    Some("trap"),
+                ),
+            ),
+        );
+
+        // 6. Negative: shifted index x[i + 1] must NOT be hoisted.
+        let shifted_idx_skip = test_fn(
+            "elem.shifted_idx_skip",
+            vec![
+                Param {
+                    name: "x".to_owned(),
+                    ty: f32_slice.clone(),
+                },
+                Param {
+                    name: "out".to_owned(),
+                    ty: f32_slice_mut.clone(),
+                },
+                Param {
+                    name: "n".to_owned(),
+                    ty: Type::U32,
+                },
+            ],
+            Type::Unit,
+            for_set(
+                Expr::Lit(ScalarLit::U32(0)),
+                Expr::Ref("n".to_owned()),
+                None,
+                "out",
+                alu(
+                    "add",
+                    Type::F32,
+                    vec![
+                        idx(
+                            "x",
+                            Type::F32,
+                            alu(
+                                "add",
+                                Type::U32,
+                                vec![Expr::Ref("i".to_owned()), Expr::Lit(ScalarLit::U32(1))],
+                                Some("wrap"),
+                            ),
+                        ),
+                        Expr::Lit(ScalarLit::F32Bits(1.0f32.to_bits())),
+                    ],
+                    None,
+                ),
+            ),
+        );
+
+        // 7. Negative: shift >= bit_width(T) must NOT be hoisted.
+        let bad_shift_skip = test_fn(
+            "elem.bad_shift_skip",
+            vec![
+                Param {
+                    name: "a".to_owned(),
+                    ty: u32_slice,
+                },
+                Param {
+                    name: "out".to_owned(),
+                    ty: u32_slice_mut,
+                },
+                Param {
+                    name: "n".to_owned(),
+                    ty: Type::U32,
+                },
+            ],
+            Type::Unit,
+            for_set(
+                Expr::Lit(ScalarLit::U32(0)),
+                Expr::Ref("n".to_owned()),
+                None,
+                "out",
+                alu(
+                    "shl",
+                    Type::U32,
+                    vec![
+                        idx("a", Type::U32, Expr::Ref("i".to_owned())),
+                        Expr::Lit(ScalarLit::U32(32)),
+                    ],
+                    None,
+                ),
+            ),
+        );
+
+        // 8. Negative: step = 2 must NOT be hoisted.
+        let step2_skip = test_fn(
+            "elem.step2_skip",
+            vec![
+                Param {
+                    name: "x".to_owned(),
+                    ty: f32_slice,
+                },
+                Param {
+                    name: "out".to_owned(),
+                    ty: f32_slice_mut,
+                },
+                Param {
+                    name: "n".to_owned(),
+                    ty: Type::U32,
+                },
+            ],
+            Type::Unit,
+            for_set(
+                Expr::Lit(ScalarLit::U32(0)),
+                Expr::Ref("n".to_owned()),
+                Some(Expr::Lit(ScalarLit::U32(2))),
+                "out",
+                alu(
+                    "add",
+                    Type::F32,
+                    vec![
+                        idx("x", Type::F32, Expr::Ref("i".to_owned())),
+                        Expr::Lit(ScalarLit::F32Bits(1.0f32.to_bits())),
+                    ],
+                    None,
+                ),
+            ),
+        );
+
+        let rs = emit_rust(
+            &[
+                f32_distinct,
+                f32_inplace,
+                u32_wrap,
+                i32_inplace,
+                u8_wrap,
+                trap_skip,
+                shifted_idx_skip,
+                bad_shift_skip,
+                step2_skip,
+            ],
+            "elem.aion",
+            &CodegenOptions::default(),
+        )
+        .expect("emit succeeds");
+
+        assert!(!rs.contains("unsafe"));
+        assert_eq!(rs.matches("let __aion_ew_dst_").count(), 5);
+
+        // 0: f32 distinct with deduplicated x and y subslices.
+        assert!(rs.contains("let __aion_ew_s0_0 = &x[__aion_ew_s_0..__aion_ew_e_0];"));
+        assert!(rs.contains("let __aion_ew_s1_0 = &y[__aion_ew_s_0..__aion_ew_e_0];"));
+        assert!(!rs.contains("__aion_ew_s2_0"));
+        assert!(rs.contains("let __aion_ew_dst_0 = &mut out[__aion_ew_s_0..__aion_ew_e_0];"));
+        assert!(rs.contains("for __aion_ew_i_0 in 0..__aion_ew_n_0 {"));
+        assert!(!rs.contains("__aion_ew_cur_0"));
+        assert!(rs.contains(".mul_add("));
+        assert!(rs.contains(".abs()"));
+        assert!(rs.contains(".max(f32::from_bits(1065353216u32))).sqrt()"));
+
+        // 1: f32 in-place reads dst[i] via __aion_ew_cur_1 (no dual borrow &dst[...]).
+        assert!(rs.contains("let __aion_ew_s0_1 = &x[__aion_ew_s_1..__aion_ew_e_1];"));
+        assert!(!rs.contains("__aion_ew_s1_1"));
+        assert!(rs.contains("let __aion_ew_dst_1 = &mut dst[__aion_ew_s_1..__aion_ew_e_1];"));
+        assert!(rs.contains("let __aion_ew_cur_1 = __aion_ew_dst_1[__aion_ew_i_1];"));
+        assert!(rs.contains("(-(__aion_ew_s0_1[__aion_ew_i_1]))"));
+        assert!(rs.contains(").min(scale)"));
+        assert!(!rs.contains("&dst["));
+        assert!(!rs.contains("&buf["));
+
+        // 2: u32 wrapping ops + bitwise + constant shifts, deduplicated a and b.
+        assert!(rs.contains("let __aion_ew_s0_2 = &a[__aion_ew_s_2..__aion_ew_e_2];"));
+        assert!(rs.contains("let __aion_ew_s1_2 = &b[__aion_ew_s_2..__aion_ew_e_2];"));
+        assert!(!rs.contains("__aion_ew_s2_2"));
+        assert!(rs.contains("let __aion_ew_dst_2 = &mut out[__aion_ew_s_2..__aion_ew_e_2];"));
+        assert!(rs.contains(".wrapping_add("));
+        assert!(rs.contains(".wrapping_mul(3u32)"));
+        assert!(rs.contains(".wrapping_shl(5u32)"));
+        assert!(rs.contains(".wrapping_shr(2u32)"));
+
+        // 3: i32 in-place shr_u uses unsigned logical shift + wrapping_sub.
+        assert!(rs.contains("let __aion_ew_dst_3 = &mut buf[__aion_ew_s_3..__aion_ew_e_3];"));
+        assert!(rs.contains("let __aion_ew_cur_3 = __aion_ew_dst_3[__aion_ew_i_3];"));
+        assert!(rs.contains("(((__aion_ew_cur_3) as u32).wrapping_shr(4u32) as i32)"));
+        assert!(rs.contains(".wrapping_sub(1i32)"));
+
+        // 4: u8 wrapping_add + xor hoisted (distinct from byte-copy).
+        assert!(rs.contains("let __aion_ew_s0_4 = &src[__aion_ew_s_4..__aion_ew_e_4];"));
+        assert!(rs.contains("let __aion_ew_dst_4 = &mut dst[__aion_ew_s_4..__aion_ew_e_4];"));
+        assert!(rs.contains("(__aion_ew_s0_4[__aion_ew_i_4]).wrapping_add(7u8)"));
+
+        // 5, 6, 7: rejected loops fall back to scalar `for i in ...`.
+        assert_eq!(
+            rs.matches("for i in (0u32 as u32)..(n as u32) {").count(),
+            3
+        );
+        assert!(rs.contains(".checked_add("));
+        // 8: step = 2 falls back to stepped loop.
+        assert_eq!(rs.matches("zero step in for range").count(), 1);
     }
 }
