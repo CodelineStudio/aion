@@ -1,0 +1,59 @@
+@epoch(1)
+@intent("Scan unsigned ASCII decimal integer fields separated by comma, LF, CR, or space and write count, wrapping sum, min, and max into out[0..4]")
+@provenance(human,1,aion.csv)
+@effects(mem.arg_mut)
+@fp(strict)
+fn csv.scan_u64_fields(data:Slice<u8>,n:u32,out:SliceMut<u64>)->rc:u32{
+  if(alu::gt_u<bool>(alu::cast<u64>(n),data.len)){
+    return u32(0);
+  }
+  if(alu::lt_u<bool>(out.len,u64(4))){
+    return u32(0);
+  }
+  let mut cur:u64=u64(0);
+  let mut in_num:bool=false;
+  let mut count:u64=u64(0);
+  let mut sum:u64=u64(0);
+  let mut min_val:u64=u64(18446744073709551615);
+  let mut max_val:u64=u64(0);
+  for i:u32 in u32(0)..n{
+    let b:u8=data[i]:u8;
+    let is_digit:bool=alu::and<bool>(alu::ge_u<bool>(b,u8(48)),alu::le_u<bool>(b,u8(57)));
+    if(is_digit){
+      let digit:u64=alu::cast<u64>(alu::sub<u8>(b,u8(48))[overflow=wrap]);
+      set cur=alu::add<u64>(alu::mul<u64>(cur,u64(10))[overflow=wrap],digit)[overflow=wrap];
+      set in_num=true;
+    }else{
+      let is_comma_or_lf:bool=alu::or<bool>(alu::eq<bool>(b,u8(44)),alu::eq<bool>(b,u8(10)));
+      let is_cr_or_sp:bool=alu::or<bool>(alu::eq<bool>(b,u8(13)),alu::eq<bool>(b,u8(32)));
+      let is_sep:bool=alu::or<bool>(is_comma_or_lf,is_cr_or_sp);
+      if(alu::and<bool>(is_sep,in_num)){
+        set count=alu::add<u64>(count,u64(1))[overflow=wrap];
+        set sum=alu::add<u64>(sum,cur)[overflow=wrap];
+        if(alu::lt_u<bool>(cur,min_val)){
+          set min_val=cur;
+        }
+        if(alu::gt_u<bool>(cur,max_val)){
+          set max_val=cur;
+        }
+        set cur=u64(0);
+        set in_num=false;
+      }
+    }
+  }
+  if(in_num){
+    set count=alu::add<u64>(count,u64(1))[overflow=wrap];
+    set sum=alu::add<u64>(sum,cur)[overflow=wrap];
+    if(alu::lt_u<bool>(cur,min_val)){
+      set min_val=cur;
+    }
+    if(alu::gt_u<bool>(cur,max_val)){
+      set max_val=cur;
+    }
+  }
+  set out[u32(0)]=count;
+  set out[u32(1)]=sum;
+  set out[u32(2)]=min_val;
+  set out[u32(3)]=max_val;
+  return alu::cast<u32>(count);
+}
