@@ -3,6 +3,7 @@
 
 pub mod hotswap;
 pub mod ring_dma;
+pub mod slab;
 pub mod transcode;
 
 use std::time::Instant;
@@ -356,6 +357,26 @@ pub fn ffi_guard_h_source() -> &'static str {
 /// Embedded C17 source for the `PROT_READ` FFI dispatch table and guard-page canary buffers.
 pub fn ffi_guard_c_source() -> &'static str {
     include_str!("../c/aion_ffi_guard.c")
+}
+
+/// Embedded C17 header for the fixed-capacity caller-owned generational slab allocator.
+pub fn slab_gen_h_source() -> &'static str {
+    include_str!("../c/aion_slab_gen.h")
+}
+
+/// Embedded C17 source for the fixed-capacity caller-owned generational slab allocator.
+pub fn slab_gen_c_source() -> &'static str {
+    include_str!("../c/aion_slab_gen.c")
+}
+
+/// Embedded C17 header for explicit opt-in `aion_parallel_for`.
+pub fn par_for_h_source() -> &'static str {
+    include_str!("../c/aion_par_for.h")
+}
+
+/// Embedded C17 source for explicit opt-in `aion_parallel_for`.
+pub fn par_for_c_source() -> &'static str {
+    include_str!("../c/aion_par_for.c")
 }
 
 /// Fixed 8-byte execution telemetry record stored in the flight-recorder ring buffer.
@@ -831,5 +852,53 @@ mod tests {
         assert!(gc.contains("aion_ffi_table_free"));
         assert!(gc.contains("aion_guard_buffer_alloc"));
         assert!(gc.contains("aion_guard_buffer_free"));
+    }
+
+    #[test]
+    fn slab_gen_and_par_for_sources_are_spdx_and_complete() {
+        let sh = slab_gen_h_source();
+        let sc = slab_gen_c_source();
+        let ph = par_for_h_source();
+        let pc = par_for_c_source();
+
+        assert!(sh.starts_with("// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception"));
+        assert!(sc.starts_with("// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception"));
+        assert!(ph.starts_with("// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception"));
+        assert!(pc.starts_with("// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception"));
+
+        assert!(sh.contains("extern \"C\""));
+        assert!(sh.contains("AionGenHandle"));
+        assert!(sh.contains("AionSlabHeader"));
+        assert!(sh.contains("UINT32_MAX"));
+        assert!(sh.contains("aion_slab_init"));
+        assert!(sh.contains("aion_slab_alloc"));
+        assert!(sh.contains("aion_slab_free"));
+        assert!(sh.contains("aion_slab_is_valid"));
+
+        assert!(sc.contains("aion_slab_init"));
+        assert!(sc.contains("aion_slab_alloc"));
+        assert!(sc.contains("aion_slab_free"));
+        assert!(sc.contains("aion_slab_is_valid"));
+        assert!(sc.contains("AION_SLAB_GEN_RETIRED"));
+        assert!(!sc.contains("<stdlib.h>"));
+        assert!(!sc.contains("malloc("));
+        assert!(!sc.contains("calloc("));
+        assert!(!sc.contains("realloc("));
+        assert!(!sc.contains("aligned_alloc("));
+        assert!(!sc.contains(" free("));
+
+        assert!(ph.contains("extern \"C\""));
+        assert!(ph.contains("AionParForFn"));
+        assert!(ph.contains("aion_parallel_for"));
+        assert!(ph.contains("64"));
+
+        assert!(pc.contains("aion_parallel_for"));
+        assert!(pc.contains("pthread_create"));
+        assert!(pc.contains("pthread_join"));
+        assert!(pc.contains("AION_PAR_FOR_MAX_WORKERS"));
+        assert!(!pc.contains("malloc("));
+        assert!(!pc.contains("calloc("));
+        assert!(!pc.contains("realloc("));
+        assert!(!pc.contains("aligned_alloc("));
     }
 }
