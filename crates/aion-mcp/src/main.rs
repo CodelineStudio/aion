@@ -487,6 +487,7 @@ struct UpgradeCliArgs<'a> {
 struct RunCliArgs<'a> {
     file: &'a str,
     trace: bool,
+    route: bool,
     march: Option<&'a str>,
 }
 
@@ -1177,15 +1178,19 @@ fn parse_upgrade_args(rest: &[String]) -> Result<UpgradeCliArgs<'_>, String> {
 }
 
 fn parse_run_args(rest: &[String]) -> Result<RunCliArgs<'_>, String> {
-    let usage = "usage: aion run <file.aion> [--trace] [--march=<cpu>]";
+    let usage = "usage: aion run <file.aion> [--trace] [--route] [--march=<cpu>]";
     let mut file: Option<&str> = None;
     let mut trace = false;
+    let mut route = false;
     let mut march: Option<&str> = None;
     let mut i = 0;
     while i < rest.len() {
         let arg = rest[i].as_str();
         if arg == "--trace" {
             trace = true;
+            i += 1;
+        } else if arg == "--route" {
+            route = true;
             i += 1;
         } else if let Some(val) = arg.strip_prefix("--march=") {
             if val.is_empty() {
@@ -1210,7 +1215,12 @@ fn parse_run_args(rest: &[String]) -> Result<RunCliArgs<'_>, String> {
         }
     }
     let file = file.ok_or_else(|| usage.to_owned())?;
-    Ok(RunCliArgs { file, trace, march })
+    Ok(RunCliArgs {
+        file,
+        trace,
+        route,
+        march,
+    })
 }
 
 fn parse_minimodel_compile_args(rest: &[String]) -> Result<MinimodelCompileCliArgs<'_>, String> {
@@ -1628,6 +1638,19 @@ fn run_module_cmd(nodes: &[TopNode], ropts: RunCliArgs<'_>) -> Result<(), CliErr
     link_cmd.arg("-ldl").arg("-o").arg(&exe_path);
     run_checked_cmd(&mut link_cmd, "clang++.run_link")?;
 
+    if ropts.route {
+        let decisions = aion_codegen_accel::route_module(
+            nodes,
+            1_048_576,
+            aion_codegen_accel::Residency::Host,
+            false,
+        );
+        let payload = serde_json::json!({ "route": decisions });
+        let json = serde_json::to_string(&payload)
+            .map_err(|e| format!("failed to serialize route decisions: {e}"))?;
+        eprintln!("{json}");
+    }
+
     let status = Command::new(&exe_path)
         .status()
         .map_err(|e| format!("failed to execute {}: {e}", exe_path.display()))?;
@@ -1722,7 +1745,7 @@ fn print_usage() {
     eprintln!("  aion verify <file.aion> [--esbmc-timeout-ms=N] [--no-fuzz] [--no-esbmc] [--no-shadow] [--json]");
     eprintln!("  aion build <file.aion> -o <exe> [--verify] [--opt=O2|O3] [--march=<cpu>] [--esbmc-timeout-ms=N]");
     eprintln!("  aion build-mix <file.aim> (-o <exe> | --lib [--out-dir=<dir>]) [--verify] [--opt=O2|O3] [--march=<cpu>] [--esbmc-timeout-ms=N]");
-    eprintln!("  aion run <file.aion> [--trace] [--march=<cpu>]");
+    eprintln!("  aion run <file.aion> [--trace] [--route] [--march=<cpu>]");
     eprintln!("  aion minimodel-compile <input.mlir> [--out=<model.vmfb>] [--backend=llvm-cpu]");
     eprintln!("  aion upgrade <file.aion> --to-epoch=<N> [--receipt]");
     eprintln!("  aion import-header <foo.h> --lib=<id> --semver=<range> [--effect=<cap>]...");
@@ -1768,11 +1791,17 @@ mod tests {
         assert!(up.receipt);
         assert!(parse_upgrade_args(&args(&["mod.aion"])).is_err());
 
-        let ra = args(&["mod.aion", "--trace", "--march=x86-64-v3"]);
+        let ra = args(&["mod.aion", "--trace", "--route", "--march=x86-64-v3"]);
         let rp = parse_run_args(&ra).expect("parses run args");
         assert_eq!(rp.file, "mod.aion");
         assert!(rp.trace);
+        assert!(rp.route);
         assert_eq!(rp.march, Some("x86-64-v3"));
+        let ra_default = args(&["mod.aion"]);
+        let rp_default = parse_run_args(&ra_default).expect("parses default run args");
+        assert!(!rp_default.trace);
+        assert!(!rp_default.route);
+        assert_eq!(rp_default.march, None);
         assert!(parse_run_args(&args(&["mod.aion", "--march="])).is_err());
     }
 

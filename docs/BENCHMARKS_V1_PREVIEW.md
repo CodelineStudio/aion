@@ -1,7 +1,7 @@
-# AION Benchmarks — v1.0 Preview (Waves 1–17)
+# AION Benchmarks — v1.0 Preview (Waves 1–18)
 
-**Scope:** Honest empirical snapshot through Wave 17 (`HEAD` `a37ca3f`, **`108/108` tests PASS**, zero warnings).
-**Sources:** `docs/ROADMAP.md`, `CHANGELOG.md`, and `tools/benchmarks/*.py` (live Wave 4–17 runs; no extrapolated figures).
+**Scope:** Honest empirical snapshot through Wave 18 (`HEAD` `6fd7f8c`, **`117/117` tests PASS**, zero warnings).
+**Sources:** `docs/ROADMAP.md`, `CHANGELOG.md`, and `tools/benchmarks/*.py` (live Wave 4–18 runs; no extrapolated figures).
 **License:** `Apache-2.0 WITH LLVM-exception` | **Status:** Pre-`v1.0.0` preview (`v0.1`, `v0.2`, and `v0.4` GPU/JIT/CPU gates green).
 
 ---
@@ -26,6 +26,7 @@
 
 | Workload / Primitive | Wave | Measured Result | Notes |
 | :--- | :--- | :--- | :--- |
+| Auto elementwise `u32` SIMD | 18 | **`125.2 GB/s`** (**`bit_exact=true`**) | Single dominating null+bounds check + `#pragma clang loop vectorize(enable)` (`4d87406`) |
 | Strict elementwise `f32` auto-SIMD (`saxpy`) | 17 | **`121.8 GB/s`** (**`max_err=0.0`**) | Dominating bounds hoist + `#pragma clang loop vectorize(enable)` (`9dacda7`) |
 | Auto Tier-1 `@fp(reassociative)` `f32` dot | 16 | **`20.91×`** (**`3,865.4 → 184.9 ns`**) | `abs_err 7.63e-05`; preserves scalar order on `@fp(strict)` / Tier-2 (`94e0643`) |
 | `vec.dot_f32_avx512` (`AVX-512` dot) | 4 | **`180.0 ns`** vs C++23 **`194.4 ns`** | Proved loop-index `AVX-512` codegen |
@@ -50,16 +51,17 @@
 
 | Gate / Check | Milestone | Wave | Measured Result | Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| AST syntax, `fmt` & `B2-obj` bijection | `v0.1` (`T01`) | 12 | **`10,000 / 10,000`** pass | `fmt` idempotence + `validate-b2` + `decode-b2` |
-| Dual-compiler C++23 vs Rust `2024` eval | `v0.1` (`T01`) | 12 | **`7,680 / 7,680`** bit-exact (`0` mismatches) | `120` funcs × `64` vectors, `11.87 s`, strict `-D unsafe_code -D warnings` |
-| Seeded negative bug audit (8 categories) | `v0.2` (`T02`) | 12 | **`223 / 223`** (**`100.0%`**) caught | Incl. live `ESBMC 8.9.0` overflow catches |
-| Diagnostic format & size cap | `v0.2` (`T02`) | 12 | **`223`** JSON, **`0`** plain-text, **`max 248 B`** | Satisfies `<= 250 B` cap |
+| AST syntax, `fmt` & `B2-obj` bijection | `v0.1` (`T01`) | 12 / 18 | **`10,000 / 10,000`** pass | Post-auto-opt re-verified (`6fd7f8c`); `fmt` idempotence + `validate-b2` + `decode-b2` |
+| Dual-compiler C++23 vs Rust `2024` eval | `v0.1` (`T01`) | 12 / 18 | **`7,680 / 7,680`** bit-exact (`0` mismatches) | Post-auto-opt re-verified (`6fd7f8c`); `120` funcs × `64` vectors, strict `-D unsafe_code -D warnings` |
+| Seeded negative bug audit (8 categories) | `v0.2` (`T02`) | 12 / 18 | **`223 / 223`** (**`100.0%`**) caught | Post-auto-opt re-verified (`6fd7f8c`); incl. live `ESBMC 8.9.0` overflow catches |
+| Diagnostic format & size cap | `v0.2` (`T02`) | 12 / 18 | **`223`** JSON, **`0`** plain-text, **`max 248 B`** | Post-auto-opt re-verified (`6fd7f8c`); satisfies `<= 250 B` cap |
 | Atomic 8B Flight Recorder | `v0.4` (`T04`) | 7 | **`TSan` PASS** | `seq_cst` fence on `begin_idx`, safe Rust wrapper |
 | Copy-and-Patch RW→RX stencil baker | `v0.4` (`T04`) | 10 | **`6 / 6`** x86-64 thresholds | `mmap`/`mprotect` RW→RX (**zero RWX**) |
 | Cross-ISA ARM64 parity (`qemu-aarch64`) | `v0.4` (`T04`) | 9 | **`0-ULP`** bit-exact | Enforced `-ffp-contract=off` |
 | `mix.rs` loader hardening | `v0.1` (`T01`) | 5 / 8 | **PASS** | `O_NOFOLLOW`, `deny_unknown_fields`, traversal/symlink rejection |
+| Triple-buffered `:ring-dma` staging | `v0.4` (`T04`) | 18 | **PASS** (zero-`unsafe` Rust) | `RingDma` fenced `Free -> DiskDmaFilling -> AccelInFlight -> CpuReady -> Free` (`4eb26ed`) |
 | `AoSoA8↔AoSoA16` live hot-swap | `v0.5` (`T05`) | 10 | **PASS** (zero-`unsafe` Rust) | `AoSoAState` migration + `EpochSwapController` |
-| Full workspace test suite | Waves 1–17 | 17 | **`108 / 108`** PASS | Zero compiler warnings (`a37ca3f`, incl. strict elementwise auto-SIMD, `aion route`, archive app) |
+| Full workspace test suite | Waves 1–18 | 18 | **`117 / 117`** PASS | Zero compiler warnings (`6fd7f8c`, incl. auto `u32` SIMD, `ring_dma.rs`, `aion_route_module`) |
 
 *Seeded bug categories (`seeded_bug_audit.py`):* `whitespace_bom_crlf`, `duplicate_and_naming`, `ast_depth_and_limits`, `effect_lattice_escapes`, `b2_schema_and_contract_tamper`, `mix_manifest_security`, `loop_safety_caps`, `live_esbmc_overflow`.
 
@@ -68,7 +70,7 @@
 | Area | Wave | Measured Result | Notes |
 | :--- | :--- | :--- | :--- |
 | `aion route` Roofline CPU/GPU router CLI | 17 | **PASS** (deterministic) | `roofline.rs` AI + residency (`host`/`vram`/`cold`) + saturation fallback (`43ea797`) |
-| `aion mcp` live JSON-RPC 2.0 round-trip | 16 | **`8` tools** PASS | `tools/benchmarks/llguidance_bpe_bench.py` (`5b72f4a`) |
+| `aion mcp` live JSON-RPC 2.0 round-trip | 16 / 18 | **`9` tools** PASS | Added `aion_route_module` (`7d99123`); Wave 16 live test: `8` tools (`5b72f4a`) |
 | `llguidance 1.11.0` synthetic subword | 16 | **`153` vs `269` tokens**, **`4.119 µs/token`** | `synthetic-json-subword` vocab (see Caveats) |
 | `aion schema --llg` generation | 7 | **`1.298 ms`** | Native `anyOf` JSON Schema for `llguidance 1.11.0` |
 | `llguidance 1.11.0` live `LLMatcher` | 8 | **`2.442 µs/token`** (`p99 13.841 µs`) | Byte-level `256+EOS` vocab (see Caveats) |
